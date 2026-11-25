@@ -8,6 +8,9 @@
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageRenderPreset.h"
 #include "Stage/MMDStageMaterialState.h"
+#include "Rendering/MMDOutlineState.h"
+#include "Editor/MMDRenderPresetPersistence.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "Rendering/UMMDLightingEnvironmentLibrary.h"
 #include "Rendering/MMDEndfieldNativeBackend.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -175,7 +178,7 @@ TSharedRef<SWidget> MMDImportSetting::BuildRenderPresetPanel()
 		[SNew(STextBlock).Text_Lambda([this]() { return GetRenderPresetTargetText(); }).ToolTipText_Lambda([this]() { return GetRenderPresetTargetText(); })
 			.OverflowPolicy(ETextOverflowPolicy::Ellipsis).ColorAndOpacity(MutedText)];
 	Panel->AddSlot().AutoHeight().Padding(0, 0, 0, 12)
-		[Hint(TEXT("保留角色底色与贴图。临时预览，关闭面板或重载后恢复；保存关卡保留原材质。"))];
+		[Hint(TEXT("保留角色底色与贴图。「预览角色」模式下点击风格，会把材质保存为资产并写入关卡中的对应 Actor（需保存关卡）；「关卡所选」模式只做临时预览。"))];
 
 	Panel->AddSlot().AutoHeight().Padding(0, 0, 0, 12)
 	[
@@ -262,6 +265,7 @@ TSharedRef<SWidget> MMDImportSetting::BuildRenderPresetPanel()
 				.IsEnabled_Lambda([this, bAssetExists]() { return bAssetExists && !GetRenderPresetTargets().IsEmpty(); })
 				.ToolTipText(LOCTEXT("ImportPresets_008", "应用到上方指定的角色。重复选择保留当前预览；按住 Shift 点击可重新应用修改后的配方。"))
 				.OnClicked_Lambda([this, Path]() { return ApplyRenderPreset(Path, FSlateApplication::Get().GetModifierKeys().IsShiftDown()); })
+				]
 			]
 		];
 	};
@@ -391,6 +395,176 @@ FReply MMDImportSetting::ApplyRenderPreset(const FString& PresetPath, bool bForc
 	ShowImportProgress(Applied > 0 ? FString::Printf(TEXT("已应用 %s：%d/%d 个网格，可恢复原材质。"), *Name, Applied, Targets.Num())
 		: TEXT("未应用预设，请先选择有效角色与目标范围。"),
 		Applied == Targets.Num() && Applied > 0 ? EMMDMessageType::Success : EMMDMessageType::Warning);
+	// 预览角色模式下默认把结果落盘并写入关卡中的对应 Actor；没有对应 Actor 时仅预览。
+	// 推迟到下一帧执行，让预览先显示出来，保存资产不会卡住这一帧。
+	FTSTicker::RemoveTicker(PendingActorSync);
+	if (Applied > 0 && !bApplyPresetToLevelSelection)
+	{
+		PendingActorSync = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+			[WeakSelf = TWeakPtr<MMDImportSetting>(SharedThis(this)), WeakPreset = TWeakObjectPtr<UMMDStageRenderPreset>(Preset)](float)
+			{
+				if (const TSharedPtr<MMDImportSetting> Self = WeakSelf.Pin()) Self->SyncRenderPresetToActors(WeakPreset.Get());
+				return false;
+			}), 0.0f);
+	}
+	return FReply::Handled();
+}
+
+TArray<AActor*> MMDImportSetting::GetSyncTargetActors() const
+{
+	TArray<AActor*> Result;
+	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World || GEditor->PlayWorld || !ViewPanel.IsValid()) return Result;
+	const AActor* PreviewActor = ViewPanel->GetPreviewActor();
+	const USkeletalMeshComponent* PreviewComponent = PreviewActor ? PreviewActor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+	const USkeletalMesh* Mesh = PreviewComponent ? PreviewComponent->GetSkeletalMeshAsset() : nullptr;
+	if (!Mesh) return Result;
+	auto Matches = [World, Mesh](AActor* Actor)
+	{
+		const USkeletalMeshComponent* Component = IsValid(Actor) && Actor->GetWorld() == World ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+		return Component && Component->GetSkeletalMeshAsset() == Mesh;
+	};
+	if (Matches(LastImportedMMDActor.Get())) Result.Add(LastImportedMMDActor.Get());
+	if (GEditor->GetSelectedActors())
+	{
+		for (FSelectionIterator It(*GEditor->GetSelectedActors()); It; ++It)
+		{
+			AActor* Actor = Cast<AActor>(*It);
+			if (Matches(Actor)) Result.AddUnique(Actor);
+		}
+	}
+	return Result;
+}
+
+FReply MMDImportSetting::SyncRenderPresetToActors(UMMDStageRenderPreset* Preset)
+{
+	const TArray<AActor*> Actors = GetSyncTargetActors();
+	const TArray<USkeletalMeshComponent*> PreviewTargets = GetRenderPresetTargets();
+	USkeletalMeshComponent* Preview = PreviewTargets.Num() == 1 ? PreviewTargets[0] : nullptr;
+	const UMMDStageMaterialState* State = Preview ? Preview->GetAssetUserData<UMMDStageMaterialState>() : nullptr;
+	if (!IsValid(Preset) || Actors.IsEmpty() || bApplyPresetToLevelSelection || !Preview || !State
+		|| !State->bAppliedWithReplacement || State->AppliedPreset != Preset)
+	{
+		return FReply::Handled();
+	}
+	const double SyncStart = FPlatformTime::Seconds();
+	const int32 SlotCount = Preview->GetNumMaterials();
+	const USkeletalMesh* Mesh = Preview->GetSkeletalMeshAsset();
+	const FString MeshPackage = Mesh->GetOutermost()->GetName();
+	if (SlotCount <= 0 || State->AppliedMaterials.Num() != SlotCount || !MeshPackage.StartsWith(TEXT("/Game/")))
+	{
+		ShowImportProgress(TEXT("角色网格必须是 /Game 下已保存的资产，且已完整应用风格，才能把材质保存到磁盘。"), EMMDMessageType::Error);
+		return FReply::Handled();
+	}
+	const UMMDOutlineState* Outline = Preview->GetAssetUserData<UMMDOutlineState>();
+	if (Outline && Outline->AppliedSlotOverlays.Num() != SlotCount)
+	{
+		ShowImportProgress(TEXT("描边预览槽数量与材质槽数量不一致，请重新点击「预览风格」。"), EMMDMessageType::Error);
+		return FReply::Handled();
+	}
+
+	auto Clean = [](FString Name)
+	{
+		for (TCHAR& Char : Name) if (!FChar::IsAlnum(Char) && Char != TEXT('_')) Char = TEXT('_');
+		return Name;
+	};
+	const FString PresetName = Clean(Preset->GetName());
+	const FString BaseName = Clean(Mesh->GetName()) + TEXT("_") + PresetName;
+	const FString Folder = FPackageName::GetLongPackagePath(MeshPackage) / TEXT("Materials/RenderPreset") / PresetName;
+	const FString ProfileFolder = Folder / TEXT("Profiles");
+	MMDRenderPresetPersistence::FBatch Batch;
+	TArray<UMaterialInstanceConstant*> Materials, Overlays;
+	Materials.SetNumZeroed(SlotCount);
+	Overlays.SetNumZeroed(SlotCount);
+	FString Error;
+	for (int32 Slot = 0; Slot < SlotCount; ++Slot)
+	{
+		UMaterialInterface* Applied = Preview->GetMaterial(Slot);
+		// 预设没有接管的槽保持 Actor 原有材质。
+		if (Applied && State->AppliedMaterials[Slot] == Applied
+			&& !MMDRenderPresetPersistence::CreateOrUpdateMaterialInstance(Folder, FString::Printf(TEXT("MI_%s_%02d"), *BaseName, Slot), Applied,
+				ProfileFolder, FString::Printf(TEXT("ToonProfile_%s_%02d"), *BaseName, Slot), Batch, Materials[Slot], Error))
+		{
+			ShowImportProgress(TEXT("保存角色材质失败：") + Error, EMMDMessageType::Error);
+			return FReply::Handled();
+		}
+		if (Outline && Outline->AppliedSlotOverlays[Slot]
+			&& !MMDRenderPresetPersistence::CreateOrUpdateOverlayInstance(Folder, FString::Printf(TEXT("MI_%s_Outline_%02d"), *BaseName, Slot),
+				Outline->AppliedSlotOverlays[Slot].Get(), Batch, Overlays[Slot], Error))
+		{
+			ShowImportProgress(TEXT("保存描边材质失败：") + Error, EMMDMessageType::Error);
+			return FReply::Handled();
+		}
+	}
+	const FName ShadowIncludeTag(TEXT("MMDShadowInclude"));
+	const FName ShadowExcludeTag(TEXT("MMDShadowExclude"));
+	const FScopedTransaction Transaction(LOCTEXT("ImportPresets_018", "同步 MMD 风格到 Actor（永久）"));
+	int32 Synced = 0;
+	for (AActor* Actor : Actors)
+	{
+		USkeletalMeshComponent* Component = Actor->FindComponentByClass<USkeletalMeshComponent>();
+		if (!Component || Component->GetNumMaterials() != SlotCount) continue;
+		// 先清掉“关卡所选”产生的临时 MID 状态，避免它在保存关卡时还原掉永久材质。
+		UMMDStageLibrary::RestoreCharacterMaterials(Component);
+		LevelPresetPreviews.Remove(Component);
+		SuspendedLevelPresetPreviews.Remove(Component);
+		Actor->Modify();
+		Component->SetFlags(RF_Transactional);
+		Component->Modify();
+		for (int32 Slot = 0; Slot < SlotCount; ++Slot)
+		{
+			if (Materials[Slot]) Component->SetMaterial(Slot, Materials[Slot]);
+		}
+		if (Outline)
+		{
+			Component->SetOverlayMaterial(nullptr);
+			for (int32 Slot = 0; Slot < SlotCount; ++Slot) Component->SetOverlayMaterial(Overlays[Slot], true, Slot);
+			Component->InvalidateCachedBounds();
+			Component->SetBoundsScale(Preview->BoundsScale);
+		}
+		Component->SetCastContactShadow(Preview->bCastContactShadow);
+		Component->ComponentTags.Remove(ShadowIncludeTag);
+		Component->ComponentTags.Remove(ShadowExcludeTag);
+		if (Preview->ComponentTags.Contains(ShadowIncludeTag)) Component->ComponentTags.Add(ShadowIncludeTag);
+		if (Preview->ComponentTags.Contains(ShadowExcludeTag)) Component->ComponentTags.Add(ShadowExcludeTag);
+		Component->MarkRenderStateDirty();
+		Actor->MarkPackageDirty();
+		++Synced;
+	}
+	if (GEditor) GEditor->RedrawLevelEditingViewports();
+	const double Elapsed = FPlatformTime::Seconds() - SyncStart;
+	UE_LOG(LogTemp, Log, TEXT("[MMDStyleSync] %s：%d 个资产，%d 个 Actor，耗时 %.2f 秒"), *PresetName, Batch.Assets.Num(), Synced, Elapsed);
+	if (Synced == 0)
+	{
+		ShowImportProgress(TEXT("目标 Actor 的材质槽数量与预览不一致，未修改任何 Actor。"), EMMDMessageType::Warning);
+		return FReply::Handled();
+	}
+	// Actor 已在内存中即时刷新；资产包每帧只保存一个，避免一次性卡住编辑器。
+	for (const TStrongObjectPtr<UObject>& Asset : Batch.Assets) PendingAssetSaves.AddUnique(Asset);
+	ShowImportProgress(FString::Printf(TEXT("已写入 %d 个 Actor，正在后台保存 %d 个材质资产…"), Synced, PendingAssetSaves.Num()));
+	FTSTicker::RemoveTicker(PendingAssetSaveTicker);
+	PendingAssetSaveTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+		[WeakSelf = TWeakPtr<MMDImportSetting>(SharedThis(this)), Folder, Synced](float)
+		{
+			const TSharedPtr<MMDImportSetting> Self = WeakSelf.Pin();
+			if (!Self.IsValid() || Self->PendingAssetSaves.IsEmpty()) return false;
+			const TStrongObjectPtr<UObject> Asset = Self->PendingAssetSaves[0];
+			Self->PendingAssetSaves.RemoveAt(0);
+			FString SaveError;
+			if (!MMDRenderPresetPersistence::SaveAsset(Asset.Get(), SaveError))
+			{
+				Self->PendingAssetSaves.Reset();
+				Self->ShowImportProgress(TEXT("Actor 已更新，但保存材质资产失败：") + SaveError, EMMDMessageType::Error);
+				return false;
+			}
+			if (Self->PendingAssetSaves.IsEmpty())
+			{
+				Self->ShowImportProgress(FString::Printf(TEXT("已把风格材质保存为资产（%s），并写入 %d 个 Actor。请保存关卡以保留 Actor 上的修改。"), *Folder, Synced),
+					EMMDMessageType::Success);
+				return false;
+			}
+			return true;
+		}), 0.0f);
 	return FReply::Handled();
 }
 
@@ -411,6 +585,8 @@ FReply MMDImportSetting::RestoreRenderPreset()
 
 MMDImportSetting::~MMDImportSetting()
 {
+	FTSTicker::RemoveTicker(PendingActorSync);
+	FTSTicker::RemoveTicker(PendingAssetSaveTicker);
 	FEditorDelegates::PreSaveWorldWithContext.Remove(PreSaveWorldHandle);
 	FEditorDelegates::PostSaveWorldWithContext.Remove(PostSaveWorldHandle);
 	for (const auto& Entry : LevelPresetPreviews)

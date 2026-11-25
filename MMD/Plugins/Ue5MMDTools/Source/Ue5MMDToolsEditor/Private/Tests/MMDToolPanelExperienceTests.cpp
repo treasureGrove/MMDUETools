@@ -130,7 +130,8 @@ bool FMMDToolPanelExperienceTest::RunTest(const FString& Parameters)
 	const TSharedPtr<SButton> Clear = StaticCastSharedPtr<SButton>(FindExperienceWidget(Panel, TEXT("MMD.StyleSearchClear")));
 	const TSharedPtr<SExpandableArea> Reference = StaticCastSharedPtr<SExpandableArea>(FindExperienceWidget(Panel, TEXT("MMD.StyleSearchReference")));
 	const TSharedPtr<SWidget> Empty = FindExperienceWidget(Panel, TEXT("MMD.StyleSearchEmpty"));
-	if (!TestTrue(TEXT("搜索、计数、清空、兼容分组与空状态均有实际控件"), Search && Count && Clear && Reference && Empty)) return false;
+	if (!TestTrue(TEXT("搜索、计数、清空、兼容分组与空状态均有实际控件"),
+		Search && Count && Clear && Reference && Empty)) return false;
 
 	const TSharedRef<FExperienceSampleMount> Mount = MakeShared<FExperienceSampleMount>();
 	FString SampleDirectory;

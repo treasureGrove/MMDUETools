@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Ticker.h"
 #include "Animation/CurveSequence.h"
 #include "UI/MMDToolPanelWidget.h"
 #include "UObject/StrongObjectPtr.h"
@@ -99,6 +100,8 @@ private:
     FString GetPreviewMovieResultPath(bool bOpenMovie) const;
     FReply OpenPreviewMovieResult(bool bOpenMovie);
     FReply ApplyRenderPreset(const FString& PresetPath, bool bForceRefresh = false);
+    FReply SyncRenderPresetToActors(UMMDStageRenderPreset* Preset);
+    TArray<AActor*> GetSyncTargetActors() const;
     FReply RestoreRenderPreset();
     FReply PlaceStagePreset(const FString& PresetName);
     FReply OpenPresetMap(const FString& PackagePath);
@@ -214,6 +217,9 @@ private:
     TSet<TWeakObjectPtr<USkeletalMeshComponent>> SuspendedLevelPresetPreviews;
     FDelegateHandle PreSaveWorldHandle;
     FDelegateHandle PostSaveWorldHandle;
+    FTSTicker::FDelegateHandle PendingActorSync;
+    FTSTicker::FDelegateHandle PendingAssetSaveTicker;
+    TArray<TStrongObjectPtr<UObject>> PendingAssetSaves;
 
     void SetSelectedModelTextUI(const FText& Text);
     void SetSelectedAnimTextUI(const FText& Text);
@@ -241,7 +247,7 @@ private:
     int32 PhysicsBakeWarmupFrames = 0;
 
     TArray<FMMDMaterialPresetUndoEntry> MaterialPresetUndoEntries;
-        
+
     // 🔧 添加静态成员，保存当前实例的弱引用
     static TWeakPtr<MMDImportSetting> CurrentInstance;
 };
