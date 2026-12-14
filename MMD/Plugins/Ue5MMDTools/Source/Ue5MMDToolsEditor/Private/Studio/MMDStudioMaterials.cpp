@@ -501,7 +501,9 @@ namespace Private
 		}
 		if (FLevelUtils::IsLevelLocked(Component->GetOwner()->GetLevel())) return Fail(Error, TEXT("角色所在关卡已锁定。"));
 		if (const auto* State = Component->GetAssetUserData<UMMDStageMaterialState>(); State && State->bHasMaterialSnapshot)
-			return Fail(Error, TEXT("请先在旧风格面板恢复原材质，避免临时预览覆盖这次替换。"));
+			return Fail(Error, State->SourceMesh == Component->GetSkeletalMeshAsset()
+				? TEXT("请先在材质页点击「恢复角色原材质」，再替换或调整材质。")
+				: TEXT("请先在材质页点击「清理旧网格预设」，再替换或调整材质。"));
 		if (Action == TEXT("material.tune"))
 		{
 			UMaterialInterface* Source = Component->GetMaterial(Slot);
@@ -545,6 +547,11 @@ namespace Private
 	}
 }
 
+FName BaseTextureParameter(UMaterialInterface* Material)
+{
+	return Private::FindBase(Private::TextureNames(Material), FString());
+}
+
 bool PreparePreview(USkeletalMeshComponent* Source, USkinnedMeshComponent* Preview, const FJsonObject& Args, FString& Error)
 {
 	Error.Reset();
@@ -581,7 +588,7 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	if (Action == TEXT("material.library") || Action == TEXT("material.register") || Action == TEXT("material.unregister"))
 		return Private::LibraryAction(Action, Args, Result, Error);
 	if (Action != TEXT("material.list") && Action != TEXT("material.apply") && Action != TEXT("material.reset")
-		&& Action != TEXT("material.parameters") && Action != TEXT("material.tune"))
+		&& Action != TEXT("material.parameters") && Action != TEXT("material.tune") && Action != TEXT("material.restore"))
 		return Private::Fail(Error, TEXT("不支持的材质操作。"));
 	FString Path;
 	if (Args.HasField(TEXT("actor")) && (!Args.TryGetStringField(TEXT("actor"), Path) || Path.IsEmpty()))
@@ -589,6 +596,28 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	USkeletalMeshComponent* Component = Private::ResolveCharacter(Path, Error);
 	if (!Component) return false;
 	Result.SetStringField(TEXT("actor"), Component->GetOwner()->GetPathName());
+	if (Action == TEXT("material.restore"))
+	{
+		const auto* State = Component->GetAssetUserData<UMMDStageMaterialState>();
+		if (!State || !State->bHasMaterialSnapshot) return Private::Fail(Error, TEXT("角色没有可恢复的预设快照。"));
+		const bool bMeshChanged = State->SourceMesh != Component->GetSkeletalMeshAsset();
+		if (FLevelUtils::IsLevelLocked(Component->GetOwner()->GetLevel())) return Private::Fail(Error, TEXT("角色所在关卡已锁定。"));
+		FScopedTransaction Transaction(LOCTEXT("Restore", "MMD Studio · 恢复角色原材质"));
+		Component->GetOwner()->Modify();
+		Component->SetFlags(RF_Transactional);
+		Component->Modify();
+		// 换网格时库函数只清理旧预设占用的槽，返回 false 表示没有回填旧网格快照。
+		const bool bRestored = UMMDStageLibrary::RestoreCharacterMaterials(Component);
+		if ((!bMeshChanged && !bRestored) || Component->GetAssetUserData<UMMDStageMaterialState>())
+		{
+			Transaction.Cancel();
+			return Private::Fail(Error, TEXT("恢复角色原材质失败。"));
+		}
+		Result.SetBoolField(TEXT("cleared_stale_preset"), bMeshChanged);
+		Component->GetOwner()->MarkPackageDirty();
+		GEditor->RedrawLevelEditingViewports();
+		return true;
+	}
 	if (Action != TEXT("material.list")) return Private::ChangeSlots(Component, Action, Args, Result, Error);
 	Private::ListSlots(Component, Result);
 	return true;

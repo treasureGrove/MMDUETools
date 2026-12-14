@@ -15,7 +15,6 @@ public:
 private:
 	void OnPostEngineInit();
 	void RegisterMenus();
-	TSharedRef<class SDockTab> OnSpawnPluginTab(const class FSpawnTabArgs &SpawnTabArgs);
 
 	TSharedPtr<class FUICommandList> PluginCommands;
 	TUniquePtr<class FMMDActorImportService> ActorImportService;

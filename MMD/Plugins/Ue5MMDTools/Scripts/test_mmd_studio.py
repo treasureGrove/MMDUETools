@@ -44,7 +44,9 @@ class StudioTests(unittest.TestCase):
         studio.validate('physics.joint', {'index': 3, 'spring_rotation': [1, 1, 2]})
         studio.validate('material.pack.save', {'name': '衣服', 'folders': ['/Game/Looks']})
         studio.validate('material.tune', {'slot': 1, 'parameter': 'Tint', 'value': [1, 1, .3, 1]})
+        studio.validate('material.restore', {})
         for action, args in [('light.set', {'temperature': 1}), ('scene.inspect', {'selected': 0}),
+                             ('material.restore', {'slot': 0}),
                              ('light.rig', {'reuse': ['key']}), ('camera.frame', {'keep_selection': 1}),
                              ('material.apply', {'slot': 1}), ('physics.body', {'index': True}),
                              ('physics.bake', {'asset': 'bad', 'fps': 48}), ('scene.inspect', {'extra': 1}),

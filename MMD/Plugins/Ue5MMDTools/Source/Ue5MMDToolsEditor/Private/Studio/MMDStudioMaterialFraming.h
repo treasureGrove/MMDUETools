@@ -14,5 +14,5 @@ namespace MMDStudioMaterials
 	};
 
 	FMaterialFrame FramePart(USkeletalMeshComponent* Source, int32 Slot);
-	int32 SuggestedPart(USkeletalMeshComponent* Source, FName MaterialName);
+	int32 FindFaceSlot(USkeletalMeshComponent* Source);
 }

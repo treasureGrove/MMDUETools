@@ -36,6 +36,7 @@ COMMANDS = {
     'material.tune': ('保存独立实例并绑定到指定槽，value 为标量或线性 RGBA 数组', 'actor slot! parameter! value!'),
     'material.apply': ('应用材质，mode 为 parent 时保留贴图生成新实例，direct 直接替换', 'actor slot! material! mode same_role source_base_parameter base_parameter'),
     'material.reset': ('将指定槽恢复为网格默认材质', 'actor slot! same_role'),
+    'material.restore': ('从角色预设快照恢复整位角色的原材质、阴影与描边，换网格后仅清理旧预设', 'actor'),
     'material.library': ('查看材质库，可筛选父材质', 'parents_only'),
     'material.register': ('注册已挂载的材质目录', 'folder!'),
     'material.unregister': ('取消目录注册，保留资产', 'folder!'),

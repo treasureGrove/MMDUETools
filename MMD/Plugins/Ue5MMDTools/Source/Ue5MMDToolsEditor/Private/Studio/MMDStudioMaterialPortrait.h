@@ -25,18 +25,28 @@ namespace MMDStudioMaterials
 	public:
 		SLATE_BEGIN_ARGS(SMaterialPortrait) {}
 		SLATE_END_ARGS()
-		void Construct(const FArguments&, const FAssetData& Asset, const FText& Name);
-		void Reset();
-		void Render(USkeletalMeshComponent* Source, int32 Slot, FPortrait& Portrait, const FJsonObject& Request);
+		void Construct(const FArguments&, const FAssetData& Asset, const FText& Name, bool bFaceMaterial);
+		void Reset(bool bRefreshSphere = false);
+		void Render(USkeletalMeshComponent* Source, int32 Selected, TMap<int32, FPortrait>& Frames, const FJsonObject& Request);
+		bool IsSphere() const { return bSphere; }
+		bool HasComparison() const { return bComparison; }
 		bool IsPending() const { return bPending && FPlatformTime::Seconds() >= NextCheck; }
 		const FAssetData& GetAsset() const { return Material; }
 	private:
+		void ShowSphere(UWorld* World);
+		void ShowSwatch(UTextureRenderTarget2D* Target, bool bAsSphere);
 		bool WaitForShaders(UMaterialInterface* Parent, UWorld* World);
 		void UseAssetThumbnail(const FString& Reason);
 		FAssetData Material;
 		FText Label;
 		double CompileStarted = 0;
 		double NextCheck = 0;
+		TStrongObjectPtr<UTextureRenderTarget2D> Swatch;
 		bool bPending = true;
+		bool bSphere = false;
+		bool bComparison = false;
+		bool bFacial = false;
+		bool bTryingFace = false;
+		bool bFaceFailed = false;
 	};
 }

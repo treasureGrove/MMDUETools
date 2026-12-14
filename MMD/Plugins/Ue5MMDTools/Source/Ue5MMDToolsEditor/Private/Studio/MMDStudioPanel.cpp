@@ -8,6 +8,7 @@
 #include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "Engine/Selection.h"
+#include "Import/TMMDMeshBuilder.h"
 #include "LevelSequence.h"
 #include "LevelSequenceEditorBlueprintLibrary.h"
 #include "MovieScene.h"
@@ -154,6 +155,13 @@ private:
 	{
 		const auto Box = SNew(SVerticalBox);
 		Box->AddSlot().AutoHeight()[MMDStudioFileDrop::MakePanel()];
+		Box->AddSlot().AutoHeight().Padding(0,6,0,0)[SNew(SExpandableArea).InitiallyCollapsed(true)
+			.HeaderContent()[SNew(STextBlock).Text(NSLOCTEXT("MMDStudio", "ImportOptions", "PMX 导入设置"))]
+			.BodyContent()[SNew(SCheckBox).Tag(TEXT("MMDStudio.ClassicImport"))
+				.IsChecked_Lambda([]{ return TMMDMeshBuilder::IsUseStandardMaterials() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+				.OnCheckStateChanged_Lambda([](ECheckBoxState State){ TMMDMeshBuilder::SetUseStandardMaterials(State == ECheckBoxState::Checked); })
+				.ToolTipText(NSLOCTEXT("MMDStudio", "ClassicImportTip", "取消后使用旧版分部位材质。仅影响本次编辑器会话中新导入的模型。"))
+				[SNew(STextBlock).Text(NSLOCTEXT("MMDStudio", "ClassicImport", "导入时使用 MMD 经典材质"))]]];
 		Box->AddSlot().AutoHeight().Padding(0,12,0,4)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([]{
 			const AActor* Actor = Selected();
 			if (!IsValid(Actor)) return FText::FromString(TEXT("也可以在关卡中选中已有角色。"));

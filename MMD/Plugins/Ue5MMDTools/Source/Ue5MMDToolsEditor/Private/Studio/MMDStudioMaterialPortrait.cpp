@@ -4,6 +4,12 @@
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Dom/JsonObject.h"
+#include "Editor.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
@@ -47,7 +53,7 @@ private:
 	FSlateBrush Brush;
 };
 
-static UTextureRenderTarget2D* Photograph(USkinnedMeshComponent* Subject, const FMaterialFrame& Camera)
+static UTextureRenderTarget2D* Photograph(UPrimitiveComponent* Subject, const FMaterialFrame& Camera)
 {
 	auto* Target = NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient);
 	Target->ClearColor = FLinearColor::Black;
@@ -78,25 +84,46 @@ static UTextureRenderTarget2D* Photograph(USkinnedMeshComponent* Subject, const 
 	return Target;
 }
 
-void SMaterialPortrait::Construct(const FArguments&, const FAssetData& Asset, const FText& Name)
+void SMaterialPortrait::Construct(const FArguments&, const FAssetData& Asset, const FText& Name, bool bFaceMaterial)
 {
+	bFacial = bFaceMaterial;
 	Material = Asset;
 	Label = Name;
 	Reset();
 }
 
-void SMaterialPortrait::Reset()
+void SMaterialPortrait::Reset(bool bRefreshSphere)
 {
 	bPending = true;
+	bComparison = bTryingFace = bFaceFailed = false;
 	CompileStarted = NextCheck = 0;
+	if (!bRefreshSphere && bSphere && Swatch.IsValid() && !bFacial)
+	{
+		ShowSwatch(Swatch.Get(), true);
+		return;
+	}
+	bSphere = false;
+	Swatch.Reset();
 	SetToolTipText(FText::FromName(Material.PackageName));
 	ChildSlot[SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Center)
-		[SNew(STextBlock).Text(LOCTEXT("Pending", "取景中…"))]];
+		[SNew(STextBlock).Text(LOCTEXT("Pending", "预览中…"))]];
 }
 
 void SMaterialPortrait::UseAssetThumbnail(const FString& Reason)
 {
+	if (bTryingFace)
+	{
+		bTryingFace = false;
+		bFaceFailed = true;
+		CompileStarted = NextCheck = 0;
+		return;
+	}
 	bPending = false;
+	if (Swatch.IsValid())
+	{
+		SetToolTipText(FText::FromString(Reason + TEXT("\n") + Material.GetSoftObjectPath().ToString()));
+		return;
+	}
 	const auto Thumb = MakeShared<FAssetThumbnail>(Material, 88u, 88u, UThumbnailManager::Get().GetSharedThumbnailPool());
 	FAssetThumbnailConfig Config;
 	Config.ThumbnailLabel = EThumbnailLabel::NoLabel;
@@ -119,7 +146,7 @@ bool SMaterialPortrait::WaitForShaders(UMaterialInterface* Parent, UWorld* World
 	if (CompileStarted == 0)
 	{
 		CompileStarted = Now;
-		ChildSlot[SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Center)[SNew(STextBlock).Text(LOCTEXT("Compiling", "编译中…"))]];
+		if (!Swatch.IsValid()) ChildSlot[SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Center)[SNew(STextBlock).Text(LOCTEXT("Compiling", "编译中…"))]];
 	}
 	// UE 可能仍在加载着色器缓存，待资源就绪后才接受编译请求。相同优先级由引擎去重。
 	Resource->SubmitCompileJobs_GameThread(EShaderCompileJobPriority::Normal);
@@ -128,9 +155,91 @@ bool SMaterialPortrait::WaitForShaders(UMaterialInterface* Parent, UWorld* World
 	return true;
 }
 
-void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Slot, FPortrait& Portrait, const FJsonObject& Request)
+// 仅内置父材质用统一底色比较明暗。透明和遮罩用同一条半透明带展示混合方式。
+static UMaterialInterface* SphereMaterial(UMaterialInterface* Parent, UStaticMeshComponent* Sphere)
+{
+	if (!Parent->IsA<UMaterial>() || !Parent->GetPathName().StartsWith(TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMD"))) return Parent;
+	const FName Base = BaseTextureParameter(Parent);
+	if (Base.IsNone()) return Parent;
+	auto* Sample = UMaterialInstanceDynamic::Create(Parent, Sphere);
+	if (!Sample) return Parent;
+	Sample->SetFlags(RF_Transient);
+	const bool bAlpha = Parent->GetFName() == TEXT("M_MMDStandard_Translucent") || Parent->GetFName() == TEXT("M_MMD_Base_Masked");
+	const int32 Size = bAlpha ? 128 : 1;
+	TArray64<uint8> Pixels;
+	Pixels.SetNumUninitialized(Size * Size * sizeof(FColor));
+	FColor* Data = reinterpret_cast<FColor*>(Pixels.GetData());
+	for (int32 Y = 0; Y < Size; ++Y)
+	{
+		const uint8 Alpha = bAlpha && Y > 54 && Y < 70 ? 64 : 255;
+		for (int32 X = 0; X < Size; ++X) Data[Y * Size + X] = FColor(108, 149, 196, Alpha);
+	}
+	auto* Texture = UTexture2D::CreateTransient(Size, Size, PF_B8G8R8A8, NAME_None, Pixels);
+	if (!Texture) return Parent;
+	Texture->SRGB = true;
+	Texture->UpdateResource();
+	Sample->SetTextureParameterValue(Base, Texture);
+	return Sample;
+}
+
+void SMaterialPortrait::ShowSwatch(UTextureRenderTarget2D* Target, bool bAsSphere)
+{
+	if (Target != Swatch.Get()) Swatch.Reset(Target);
+	bSphere = bAsSphere;
+	ChildSlot[SNew(SMaterialPhoto, Target)];
+	SetToolTip(SNew(SToolTip)[SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(0,0,0,6)[SNew(STextBlock).Text(Label).WrapTextAt(224.f)]
+		+ SVerticalBox::Slot().AutoHeight()[SNew(SBox).WidthOverride(224).HeightOverride(224)[SNew(SMaterialPhoto, Target)]]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0,6,0,0)[SNew(STextBlock).Text(FText::FromName(Material.PackageName)).WrapTextAt(224.f).ColorAndOpacity(FSlateColor::UseSubduedForeground())]]);
+}
+
+void SMaterialPortrait::ShowSphere(UWorld* World)
+{
+	auto* Parent = Cast<UMaterialInterface>(Material.GetAsset());
+	if (!World || !Parent || !Parent->GetMaterial() || Parent->GetMaterial()->MaterialDomain != MD_Surface)
+	{
+		UseAssetThumbnail(TEXT("当前资产无法在球体上预览。"));
+		return;
+	}
+	if (WaitForShaders(Parent, World)) return;
+	auto* Shape = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	if (!Shape) { UseAssetThumbnail(TEXT("找不到 UE 基础球体。")); return; }
+	if (Shape->IsCompiling()) { NextCheck = FPlatformTime::Seconds() + .2; return; }
+	auto* Sphere = NewObject<UStaticMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
+	Sphere->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Sphere->SetCanEverAffectNavigation(false);
+	Sphere->SetVisibleInSceneCaptureOnly(true);
+	Sphere->SetVisibleInRayTracing(false);
+	Sphere->SetCastShadow(false);
+	Sphere->SetStaticMesh(Shape);
+	Sphere->SetMaterial(0, SphereMaterial(Parent, Sphere));
+	const FVector Center(0, 0, 160);
+	Sphere->SetWorldLocation(Center);
+	Sphere->RegisterComponentWithWorld(World);
+	ON_SCOPE_EXIT { Sphere->DestroyComponent(); };
+	if (!Sphere->IsRegistered()) { UseAssetThumbnail(TEXT("球体无法注册到当前场景。")); return; }
+	const FRotator View(-13, -58, -22);
+	ShowSwatch(Photograph(Sphere, { Center - View.Vector() * 230., View, 28.f }), true);
+}
+
+void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, TMap<int32, FPortrait>& Frames, const FJsonObject& Request)
 {
 	USkeletalMesh* Mesh = Source ? Source->GetSkeletalMeshAsset() : nullptr;
+	const int32 Face = !Swatch.IsValid() && !bFaceFailed && bFacial ? FindFaceSlot(Source) : INDEX_NONE;
+	bTryingFace = Face != INDEX_NONE;
+	if (!Swatch.IsValid() && !bTryingFace)
+	{
+		ShowSphere(GEditor->GetEditorWorldContext().World());
+		if (bSphere)
+		{
+			CompileStarted = NextCheck = 0;
+			bPending = Selected != INDEX_NONE;
+		}
+		return;
+	}
+	const int32 Slot = bTryingFace ? Face : Selected;
+	if (Slot == INDEX_NONE) { bPending = false; return; }
+	FPortrait& Portrait = Frames.FindOrAdd(Slot);
 	if (!Mesh || !Source->IsRegistered() || !Mesh->GetMaterials().IsValidIndex(Slot))
 	{
 		UseAssetThumbnail(LOCTEXT("NoPart", "选择角色和部位后可对比上身效果。").ToString());
@@ -172,7 +281,13 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Slot, FPort
 	Copy->SetWorldTransform(Portrait.Transform);
 	for (int32 Index = 0; Index < Source->GetNumMaterials(); ++Index) Copy->SetMaterial(Index, Source->GetMaterial(Index));
 	FString Error;
-	if (!bOriginal && !PreparePreview(Source, Copy.Get(), Request, Error))
+	FJsonObject Trial = Request;
+	if (bTryingFace && Selected != Slot)
+	{
+		Trial.SetNumberField(TEXT("slot"), Slot);
+		Trial.SetBoolField(TEXT("same_role"), false);
+	}
+	if (!bOriginal && !PreparePreview(Source, Copy.Get(), Trial, Error))
 	{
 		UseAssetThumbnail(Error);
 		return;
@@ -192,8 +307,14 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Slot, FPort
 		Portrait.Original.Reset(Result);
 		return;
 	}
+	if (bTryingFace)
+	{
+		ShowSwatch(Result, false);
+		bTryingFace = false;
+		if (Selected != INDEX_NONE && Selected != Slot) return;
+	}
 	bPending = false;
-	ChildSlot[SNew(SMaterialPhoto, Result)];
+	bComparison = true;
 	const auto Photo = [](UTextureRenderTarget2D* Target, FText Title)
 	{
 		return SNew(SVerticalBox)

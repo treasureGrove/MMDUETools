@@ -9,44 +9,17 @@
 
 namespace MMDStudioMaterials
 {
-int32 SuggestedPart(USkeletalMeshComponent* Source, FName MaterialName)
+int32 FindFaceSlot(USkeletalMeshComponent* Source)
 {
 	const USkeletalMesh* Mesh = Source ? Source->GetSkeletalMeshAsset() : nullptr;
 	if (!Mesh || Mesh->IsCompiling()) return INDEX_NONE;
-	const bool bEye = MaterialName == TEXT("M_MMD_Eye");
-	const bool bToon = MaterialName == TEXT("M_MMD_ReferenceToon") || MaterialName == TEXT("M_MMD_UniversalAnimeToon") || MaterialName == TEXT("M_MMD_Hair");
-	const bool bAlpha = MaterialName == TEXT("M_MMDStandard_Translucent") || MaterialName == TEXT("M_MMD_Base_Masked");
-	int32 Best = INDEX_NONE;
-	int32 BestScore = -1;
 	for (int32 Slot = 0; Slot < Mesh->GetMaterials().Num(); ++Slot)
 	{
-		const UMaterialInterface* Material = Source->GetMaterial(Slot);
-		if (!Material) continue;
-		const EMMDMaterialRole Role = UMMDStageLibrary::GetResolvedCharacterMaterialRole(Source, Slot);
 		const FString Name = Mesh->GetMaterials()[Slot].MaterialSlotName.ToString();
-		const bool bSolid = Material->GetBlendMode() == BLEND_Opaque;
-		int32 Score = bSolid ? 1 : 0;
-		if (bEye && Role == EMMDMaterialRole::Eye)
-		{
-			// 优先虹膜，避免把眼白当作眼睛着色示例。
-			Score = Name.Contains(TEXT("eyeball")) || Name.Contains(TEXT("白目")) ? 4 : 5;
-		}
-		else if (bToon && Role == EMMDMaterialRole::Hair)
-		{
-			// 着色分界在带色发束上更容易观察，避免浅色皮肤高光掩盖差别。
-			Score = bSolid ? 5 : 6;
-		}
-		else if (bAlpha)
-		{
-			Score = (Role == EMMDMaterialRole::Hair ? 3 : 0) + (bSolid ? 0 : 2);
-		}
-		else if (Role == EMMDMaterialRole::Skin)
-		{
-			Score += Name.Contains(TEXT("face")) || Name.Contains(TEXT("顔")) || Name.Contains(TEXT("脸")) ? 3 : 1;
-		}
-		if (Score > BestScore) { Best = Slot; BestScore = Score; }
+		if (!(Name.Contains(TEXT("face")) || Name.Contains(TEXT("顔")) || Name.Contains(TEXT("脸")) || Name.Contains(TEXT("臉")))) continue;
+		if (Source->GetMaterial(Slot) && UMMDStageLibrary::GetResolvedCharacterMaterialRole(Source, Slot) == EMMDMaterialRole::Skin) return Slot;
 	}
-	return Best;
+	return INDEX_NONE;
 }
 
 static FBox PartBounds(USkeletalMeshComponent* Source, USkeletalMesh* Mesh, int32 Slot)

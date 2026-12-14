@@ -1,14 +1,14 @@
 # 插件文档入口
 
-2026-12-14 新导入的 PMX 默认使用 [MMD 经典材质](Screenshots/2026-12-14-mmd-standard/README.md)。它通过 LightDataRT 与 MMDShadowMapRT 读取 UE 场景灯光和阴影。已有资产保留原有材质。
+从 **窗口 → MMD Studio 制作工作台** 或关卡编辑器工具栏打开[工作台](MMD_STUDIO_WORKBENCH.md)。控制台命令 `MMD.Studio` 和 `MMD.OpenPanel` 也会打开同一个可停靠面板。工作台和[本机 CLI / MCP](MMD_STUDIO_WORKBENCH.md#让-ai-操作当前编辑器) 共用 UE 当前关卡和视口，不另开 Scene 视口。
 
-第一次制作可从 [MMD Studio 工作台](MMD_STUDIO_WORKBENCH.md) 开始。打开 **窗口 → MMD Studio 制作工作台**，先拖角色，再拖动作。界面和 [本机 CLI / MCP](MMD_STUDIO_WORKBENCH.md#让-ai-操作当前编辑器) 共用当前关卡。
+在[场景页](MMD_STUDIO_WORKBENCH.md#场景)先拖入角色，再拖入动作。新导入的 PMX 默认使用 [MMD 经典材质](Screenshots/2026-12-14-mmd-standard/README.md)，通过 LightDataRT 与 MMDShadowMapRT 读取 UE 场景灯光和阴影。已有资产保留原有材质。
 
 渲染先读[当前架构](RENDERING_ARCHITECTURE.md)。终末地 V2 已使用 Substrate packed 材质缓冲与原生逐灯后端；Reference／旧材质的 Unlit 兼容路径单独存在。不要把其中一条路径泛化为全插件现状。
 
 ## 当前维护说明
 
-- [工具面板、VMD姿势／动作、镜头与实时物理](TOOL_PANEL_GUIDE.md)
+- [工作台材质库与预设恢复](MMD_STUDIO_WORKBENCH.md#材质)、[物理](MMD_STUDIO_WORKBENCH.md#物理)、[输出](MMD_STUDIO_WORKBENCH.md#输出)
 - [命令行导入 PMX／VMD 与 JSON 报告](CLI.md)
 - [构建环境与打包（VS 18 / AutoSDK / UBA）](BUILD_ENVIRONMENT.md)
 - [后台制作 MMD、MP4音轨与可重开序列](MMD_PRODUCTION_WORKFLOW.md)
@@ -24,6 +24,8 @@
 - [修改记录](CHANGELOG.md)
 
 ## 范围受限的说明与历史材料
+
+[旧角色工坊](TOOL_PANEL_GUIDE.md)记录了旧版面板和独立预览场景的用法。当前工作台直接使用 UE 关卡视口。
 
 [舞台 Reference 预设](STAGE_RENDER_PRESETS.md)仅说明旧 Unlit 材质和舞台功能；[旧阴影 RT](MMD_SHADOW_MAP_GUIDE.md)仅服务依赖它的兼容材质。
 

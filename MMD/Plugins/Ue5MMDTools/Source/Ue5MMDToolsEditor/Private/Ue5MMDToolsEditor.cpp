@@ -4,16 +4,11 @@
 #include "Ue5MMDToolsCommands.h"
 #include "Ue5MMDToolsStyle.h"
 
-#include "Interfaces/IPluginManager.h"
-#include "LevelEditor.h"
 #include "Misc/CoreDelegates.h"
-#include "MMDImportSetting.h"
+#include "Framework/Docking/TabManager.h"
 #include "Studio/MMDStudioService.h"
-#include "Misc/Paths.h"
 #include "HAL/IConsoleManager.h"
 
-#include "SceneViewExtension.h"
-#include "ShaderCore.h"
 #include "ToolMenus.h"
 #include "Editor/FMMDActorImportService.h"
 #include "Import/TMMDMeshBuilder.h"
@@ -25,20 +20,17 @@
 #include "Editor/MMDMaterialPickerMode.h"
 #endif
 
-static const FName Ue5MMDToolsTabName("Ue5MMDTools");
 static const FName MMDStudioTabName("MMDStudioWorkbench");
-static FAutoConsoleCommand OpenStudioCommand(TEXT("MMD.Studio"), TEXT("打开关卡制作工作台"),
-	FConsoleCommandDelegate::CreateLambda([](){ FGlobalTabmanager::Get()->TryInvokeTab(MMDStudioTabName); }));
 
-// 控制台命令：MMD.OpenPanel —— 打开 MMD 工具面板（供脚本/MCP 验证用）
-static FAutoConsoleCommand CmdMMDOpenPanel(
-	TEXT("MMD.OpenPanel"),
-	TEXT("打开 MMD 工具面板（Nomad Tab）"),
-	FConsoleCommandDelegate::CreateLambda([]()
-	{
-		FGlobalTabmanager::Get()->TryInvokeTab(Ue5MMDToolsTabName);
-	}));
+static void OpenStudioPanel()
+{
+	FGlobalTabmanager::Get()->TryInvokeTab(MMDStudioTabName);
+}
 
+static FAutoConsoleCommand OpenStudioCommand(TEXT("MMD.Studio"), TEXT("打开当前关卡的 MMD 制作工作台"),
+	FConsoleCommandDelegate::CreateStatic(&OpenStudioPanel));
+static FAutoConsoleCommand CmdMMDOpenPanel(TEXT("MMD.OpenPanel"), TEXT("打开同一 MMD 制作工作台，兼容旧脚本"),
+	FConsoleCommandDelegate::CreateStatic(&OpenStudioPanel));
 
 #define LOCTEXT_NAMESPACE "FUe5MMDToolsEditorModule"
 
@@ -57,8 +49,7 @@ void FUe5MMDToolsEditorModule::StartupModule()
 	TMMDMeshBuilder::InitializeAsyncImports();
 	ActorImportService = MakeUnique<FMMDActorImportService>();
 	IMMDActorImportService::Set(ActorImportService.Get());
-	// ---------- UI ----------
-	// Defer until the engine (GEngine, Slate, ToolMenus, tab manager) is ready.
+	// 引擎初始化后再注册工作台。
 	OnPostEngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FUe5MMDToolsEditorModule::OnPostEngineInit);
 }
 
@@ -89,11 +80,9 @@ void FUe5MMDToolsEditorModule::OnPostEngineInit()
 	UToolMenus::RegisterStartupCallback(
 		FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FUe5MMDToolsEditorModule::RegisterMenus));
 
-	FGlobalTabmanager::Get()
-		->RegisterNomadTabSpawner(Ue5MMDToolsTabName,
-			FOnSpawnTab::CreateRaw(this, &FUe5MMDToolsEditorModule::OnSpawnPluginTab))
-		.SetDisplayName(LOCTEXT("FUe5MMDToolsTabTitle", "Ue5MMDTools"))
-		.SetMenuType(ETabSpawnerMenuType::Hidden);
+	// 旧布局只迁移标签标识，不再构造额外的预览场景。
+	FGlobalTabmanager::Get()->AddLegacyTabType(TEXT("Ue5MMDTools"), MMDStudioTabName);
+	FTabManager::RegisterDefaultTabWindowSize(FTabId(MMDStudioTabName), FVector2D(420, 680));
 	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(MMDStudioTabName,
 		FOnSpawnTab::CreateLambda([](const FSpawnTabArgs&)
 		{
@@ -133,19 +122,11 @@ void FUe5MMDToolsEditorModule::ShutdownModule()
 	UToolMenus::UnregisterOwner(this);
 	FUe5MMDToolsStyle::Shutdown();
 	FUe5MMDToolsCommands::Unregister();
-	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(Ue5MMDToolsTabName);
-}
-
-TSharedRef<SDockTab> FUe5MMDToolsEditorModule::OnSpawnPluginTab(const FSpawnTabArgs& SpawnTabArgs)
-{
-	TSharedRef<MMDImportSetting> ImportSetting = SNew(MMDImportSetting);
-	MMDImportSetting::RegisterInstance(ImportSetting);
-	return SNew(SDockTab).TabRole(ETabRole::NomadTab)[ImportSetting];
 }
 
 void FUe5MMDToolsEditorModule::PluginButtonClicked()
 {
-	FGlobalTabmanager::Get()->TryInvokeTab(Ue5MMDToolsTabName);
+	OpenStudioPanel();
 }
 
 void FUe5MMDToolsEditorModule::RegisterMenus()
@@ -154,9 +135,6 @@ void FUe5MMDToolsEditorModule::RegisterMenus()
 	{
 		UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
 		FToolMenuSection& Section = Menu->FindOrAddSection("WindowLayout");
-		Section.AddMenuEntry(MMDStudioTabName, LOCTEXT("MMDStudioWorkbench", "MMD Studio 制作工作台"),
-			LOCTEXT("MMDStudioDesc", "在当前关卡编辑角色、材质、物理和序列"), FSlateIcon(),
-			FUIAction(FExecuteAction::CreateLambda([](){ FGlobalTabmanager::Get()->TryInvokeTab(MMDStudioTabName); })));
 		Section.AddMenuEntryWithCommandList(
 			FUe5MMDToolsCommands::Get().OpenPluginWindow, PluginCommands);
 	}

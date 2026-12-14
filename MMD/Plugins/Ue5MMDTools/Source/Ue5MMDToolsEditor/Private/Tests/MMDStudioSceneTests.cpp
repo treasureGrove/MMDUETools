@@ -2,6 +2,10 @@
 #include "Studio/MMDStudioService.h"
 #include "Studio/MMDStudioMaterialPortrait.h"
 #include "CineCameraActor.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Stage/MMDStageLibrary.h"
+#include "Stage/MMDStageMaterialState.h"
+#include "Stage/MMDStageRenderPreset.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/IToolTip.h"
@@ -90,8 +94,9 @@ namespace
 
 	struct FStudioPortraits
 	{
-		int32 Photos = 0;
-		TSharedPtr<IToolTip> Eye;
+		int32 Count = 0;
+		TSet<FName> Photos, Spheres, Comparisons;
+		TSharedPtr<IToolTip> Base;
 		TSharedPtr<SComboButton> Picker;
 
 		void Find(TSharedRef<SWidget> Widget)
@@ -101,12 +106,16 @@ namespace
 			auto* Children = Widget->GetChildren();
 			if (Widget->GetType() == TEXT("SMaterialPortrait"))
 			{
-				// 只有真实角色照片才算完成，排除编译提示和资产缩略图。
+				++Count;
+				// 仅统计实拍，排除编译提示和资产缩略图。
 				if (Children->Num() == 1 && Children->GetChildAt(0)->GetType() == TEXT("SMaterialPhoto"))
 				{
-					++Photos;
-					if (StaticCastSharedRef<MMDStudioMaterials::SMaterialPortrait>(Widget)->GetAsset().AssetName == TEXT("M_MMD_Eye"))
-						Eye = Widget->GetToolTip();
+					const auto Tile = StaticCastSharedRef<MMDStudioMaterials::SMaterialPortrait>(Widget);
+					const FName Name = Tile->GetAsset().AssetName;
+					Photos.Add(Name);
+					if (Tile->IsSphere()) Spheres.Add(Name);
+					if (Tile->HasComparison()) Comparisons.Add(Name);
+					if (Name == TEXT("M_MMD_Base_Opaque")) Base = Tile->GetToolTip();
 				}
 				return;
 			}
@@ -132,7 +141,9 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([Dir](){ return FPaths::FileExists(Dir / TEXT("done")); },
 			[this](){ AddError(TEXT("外部客户端未完成")); return true; }, 150.f));
 	}
-	if (!FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCapture"))) return true;
+	const bool bSphereTest = FParse::Param(FCommandLine::Get(), TEXT("MMDStudioSphereTest"));
+	if (!bSphereTest && !FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCapture"))) return true;
+	if (bSphereTest && !TestEqual(TEXT("材质球测试需取消角色选择"), GEditor->GetSelectedActorCount(), 0)) return false;
 	IFileManager::Get().MakeDirectory(*Dir, true);
 	const auto Window = SNew(SWindow).Title(FText::FromString(TEXT("MMD Studio"))).AutoCenter(EAutoCenter::None)
 		.ScreenPosition(FVector2D(12,12)).ClientSize(FVector2D(420, 680)).MinHeight(680.f)[Panel];
@@ -172,20 +183,45 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 		FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Data);
 		TestTrue(TEXT("保存实拍"), FFileHelper::SaveArrayToFile(Data, *(Dir / Name)));
 	};
-	const auto WaitForPhotos = [this, Panel]()
+	const auto WaitForPhotos = [this, Panel, bSphereTest](bool bSelected, bool bToon = false)
 	{
-		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([Panel]()
+		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Panel, bSphereTest, bSelected, bToon]()
+		{
+			if (HasAnyErrors()) return true;
+			FStudioPortraits Tiles;
+			Tiles.Find(Panel);
+			const int32 Expected = bToon ? 2 : 8;
+			if (Tiles.Count != Expected || Tiles.Photos.Num() != Expected) return false;
+			const int32 ExpectedComparisons = bSelected ? Expected : (bSphereTest ? 0 : 1);
+			if (Tiles.Comparisons.Num() < ExpectedComparisons) return false;
+			TestEqual(TEXT("悬停角色对照数量"), Tiles.Comparisons.Num(), ExpectedComparisons);
+			TestEqual(TEXT("材质球实拍数量"), Tiles.Spheres.Num(), bSphereTest || bToon ? Expected : Expected - 1);
+			if (bToon)
+			{
+				TestTrue(TEXT("卡通分类只含柔和卡通和通用动画"), Tiles.Photos.Contains(TEXT("M_MMD_ReferenceToon"))
+					&& Tiles.Photos.Contains(TEXT("M_MMD_UniversalAnimeToon")));
+			}
+			else if (!bSphereTest)
+			{
+				TestTrue(TEXT("脸部材质用角色实拍且有悬停对照"), !Tiles.Spheres.Contains(TEXT("M_MMD_Face"))
+					&& Tiles.Comparisons.Contains(TEXT("M_MMD_Face")));
+			}
+			return true;
+		}, [this, Panel]()
 		{
 			FStudioPortraits Tiles;
 			Tiles.Find(Panel);
-			return Tiles.Photos == 8;
-		}, [this](){ AddError(TEXT("等待 8 张常用材质角色实拍超时")); return true; }, 120.f));
+			AddError(FString::Printf(TEXT("等待材质预览超时，条目 %d，实拍 %d，球体 %d，角色对照 %d"),
+				Tiles.Count, Tiles.Photos.Num(), Tiles.Spheres.Num(), Tiles.Comparisons.Num()));
+			return true;
+		}, 120.f));
 	};
 	for (int32 Index = 0; Index < 4; ++Index)
 	{
+		if (bSphereTest && Index != 1) continue;
 		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Pages, Index](){ Pages->SetActiveWidgetIndex(Index); }));
-		const bool bPortraitTest = Index == 1 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPortraitTest"));
-		if (bPortraitTest) WaitForPhotos();
+		const bool bPortraitTest = Index == 1 && !bSphereTest && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPortraitTest"));
+		if (bPortraitTest || bSphereTest) WaitForPhotos(false);
 		if (Index == 2 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 		{
 			for (FName Tag : {FName("MMDStudio.Preview"), FName("MMDStudio.Stop"), FName("MMDStudio.Bake"), FName("MMDStudio.Replay"), FName("MMDStudio.Stop")})
@@ -211,24 +247,9 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				TestTrue(TEXT("离开物理页时自动结束试播并恢复角色"), Target && !Target->IsTemporarilyHiddenInEditor());
 			}
 			Capture(Panel, FString::Printf(TEXT("page%d.png"), Index));
-		}, Index == 1 && !bPortraitTest ? 4.f : 1.f));
+		}, Index == 1 && !bPortraitTest && !bSphereTest ? 4.f : 1.f));
 		if (bPortraitTest)
 		{
-			const auto Compare = SNew(SWindow).SizingRule(ESizingRule::Autosized).CreateTitleBar(false);
-			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Compare]()
-			{
-				FStudioPortraits Tiles;
-				Tiles.Find(Panel);
-				if (!TestTrue(TEXT("眼睛预览有放大对照"), Tiles.Eye.IsValid())) return;
-				Compare->SetContent(Tiles.Eye->AsWidget());
-				FSlateApplication::Get().AddWindow(Compare);
-			}));
-			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Compare, Capture]()
-			{
-				if (!Compare->GetNativeWindow()) return;
-				Capture(Compare->GetContent(), TEXT("compare.png"));
-				Compare->RequestDestroyWindow();
-			}, .3f));
 			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
 			{
 				FStudioPortraits Tiles;
@@ -239,12 +260,75 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				const auto Slot = Menu ? FindStudioButton(Menu.ToSharedRef(), TEXT("MMDStudio.Slot.0")) : nullptr;
 				if (!TestTrue(TEXT("可以选取第一个材质槽"), Slot.IsValid())) return;
 				Slot->SimulateClick();
-				FStudioPortraits Reset;
-				Reset.Find(Panel);
-				TestEqual(TEXT("选槽后重新取景"), Reset.Photos, 0);
 			}, .2f));
-			WaitForPhotos();
+			WaitForPhotos(true);
 			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Panel, Capture]() { Capture(Panel, TEXT("selected.png")); }, .3f));
+			const auto Compare = SNew(SWindow).SizingRule(ESizingRule::Autosized).CreateTitleBar(false);
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Compare]()
+			{
+				FStudioPortraits Tiles;
+				Tiles.Find(Panel);
+				if (!TestTrue(TEXT("选槽后基础不透明材质有放大对照"), Tiles.Base.IsValid())) return;
+				Compare->SetContent(Tiles.Base->AsWidget());
+				FSlateApplication::Get().AddWindow(Compare);
+			}));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Compare, Capture]()
+			{
+				if (!Compare->GetNativeWindow()) return;
+				Capture(Compare->GetContent(), TEXT("compare.png"));
+				Compare->RequestDestroyWindow();
+			}, .3f));
+			for (const bool bToon : {true, false})
+			{
+				ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, bToon]()
+				{
+					const FName Tag = bToon ? TEXT("MMDStudio.Filter.Toon") : TEXT("MMDStudio.Filter.All");
+					const auto Filter = FindStudioButton(Panel, Tag);
+					if (TestTrue(Tag.ToString(), Filter && Filter->IsEnabled() && Filter->GetVisibility().IsVisible())) Filter->SimulateClick();
+				}, .2f));
+				WaitForPhotos(true, bToon);
+				if (bToon)
+				{
+					ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Panel, Capture]() { Capture(Panel, TEXT("toon.png")); }, .3f));
+				}
+			}
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			{
+				const auto Restore = FindStudioButton(Panel, TEXT("MMDStudio.Restore"));
+				TestTrue(TEXT("普通角色隐藏预设恢复按钮"), Restore && !Restore->GetVisibility().IsVisible());
+				AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+				auto* Component = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+				auto* Preset = LoadObject<UMMDStageRenderPreset>(nullptr, TEXT("/Ue5MMDTools/Stages/Presets/DA_Render_CinematicAnime.DA_Render_CinematicAnime"));
+				TestTrue(TEXT("应用角色临时风格"), UMMDStageLibrary::ApplyCharacterRenderPreset(Component, Preset));
+			}, .1f));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			{
+				const auto Restore = FindStudioButton(Panel, TEXT("MMDStudio.Restore"));
+				AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+				auto* Component = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+				auto* State = Component ? Component->GetAssetUserData<UMMDStageMaterialState>() : nullptr;
+				if (!TestTrue(TEXT("有快照时提供恢复按钮"), State && State->bHasMaterialSnapshot && Restore && Restore->GetVisibility().IsVisible())) return;
+				const auto Original = State->SourceOverrides;
+				Restore->SimulateClick();
+				TestTrue(TEXT("恢复预设前的全部材质覆盖"), Component->OverrideMaterials == Original && !Component->GetAssetUserData<UMMDStageMaterialState>());
+				FJsonObject Args, Result;
+				FString Error;
+				TestFalse(TEXT("没有快照时拒绝重复恢复"), MMDStudio::Execute(TEXT("material.restore"), Args, Result, Error));
+				// 模拟原网格已卸载，第二个槽已被用户单独修改。
+				if (!TestTrue(TEXT("测试角色至少有两个槽"), Component->GetNumMaterials() >= 2)) return;
+				auto* Old = NewObject<UMMDStageMaterialState>(Component, NAME_None, RF_Transient);
+				Old->bHasMaterialSnapshot = true;
+				Old->AppliedMaterials.Add(Component->GetMaterial(1));
+				auto* Manual = Component->GetMaterial(0);
+				Component->AddAssetUserData(Old);
+				Component->SetMaterial(0, Old->AppliedMaterials[0]);
+				Component->SetMaterial(1, Manual);
+				TestTrue(TEXT("异网格清理成功"), MMDStudio::Execute(TEXT("material.restore"), Args, Result, Error) && Result.GetBoolField(TEXT("cleared_stale_preset")));
+				TestTrue(TEXT("只清理旧预设占用的槽"), Component->OverrideMaterials.Num() >= 2 && !Component->OverrideMaterials[0]
+					&& Component->OverrideMaterials[1] == Manual && !Component->GetAssetUserData<UMMDStageMaterialState>());
+				Component->OverrideMaterials = Original;
+				Component->MarkRenderStateDirty();
+			}, .65f));
 		}
 		if (Index == 2 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 		{
