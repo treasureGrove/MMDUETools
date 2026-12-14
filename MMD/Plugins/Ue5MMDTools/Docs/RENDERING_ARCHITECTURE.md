@@ -2,6 +2,12 @@
 
 源码核对日期：2026-11-10。本文是渲染路径的总入口；历史截图与测试结果保留各自实际日期，不代表本日重测。
 
+## 2026-12-14 工作台与渲染路径
+
+[MMD Studio](MMD_STUDIO_WORKBENCH.md) 在当前关卡创建可编辑的 UE 方向光和电影摄像机，通过 Sequencer 组织镜头并向 MRQ 添加任务。编辑器入口在 `Source/Ue5MMDToolsEditor/Private/Studio/`。灯组保留关卡已有照明，请检查叠加后的曝光。渲染后端与 shader 协议沿用下文。
+
+工作台按组件的材质槽应用材质或创建独立实例。原生灯光对象本身并不能保证所有材质进入原生逐灯后端。换父材质时会尝试迁移底图等兼容参数，完整风格仍要经过 `MMDStageLibrary` 的选材、Profile 和 Face 绑定。检查时以实际绑定和后端状态为准。
+
 ## 终末地 V2：原生材质缓冲与逐灯 BSDF
 
 终末地 V2 已接入 UE 5.8.3 / CL58210709 的 Substrate Toon。有效配置下，不透明与 Masked 材质在 BasePass 写入 Substrate packed 材质缓冲，延迟光照读取数据，调用插件 BSDF 计算当前灯的响应；原生阴影、间接光和反射参与各自阶段的合成。这是已有功能，不能把整个插件描述为 Unlit／LightDataRT 手算光照。

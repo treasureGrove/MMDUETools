@@ -1,4 +1,5 @@
 #include "MMDImportSetting.h"
+#include "Studio/MMDStudioFileDrop.h"
 #include "MMDViewPanel.h"
 #include "UI/MMDToolPanelStyle.h"
 #include "UI/SMMDStudioMark.h"
@@ -47,6 +48,8 @@
 #include "TPMXParser.h"
 #include "TVMDParser.h"
 #include "MMDPhysicsSimulator.h"
+#include "Physics/MMDPhysicsProfile.h"
+#include "Studio/MMDStudioBake.h"
 #include "Import/MMDModelDataAsset.h"
 #include "Engine/SkeletalMesh.h"
 #include "Animation/AnimSequence.h"
@@ -1205,6 +1208,52 @@ static UAnimSequence* CreatePhysicsBakedAnimSequence(UAnimSequence* SourceAnim, 
 	}
 
 	return BakedAnim;
+}
+
+UAnimSequence* MMDStudioPhysics::Bake(USkeletalMeshComponent* Component, UAnimSequence* Source, const UMMDPhysicsProfile* Profile,
+	int32 Rate, int32 Warmup, FString& Error)
+{
+	USkeletalMesh* Mesh = Component ? Component->GetSkeletalMeshAsset() : nullptr;
+	if (!Mesh || !Mesh->GetSkeleton() || !Source || Source->GetSkeleton() != Mesh->GetSkeleton()
+		|| !Source->GetOutermost()->GetName().StartsWith(TEXT("/Game/")) || (Rate != 30 && Rate != 60) || Warmup < 0 || Warmup > 600)
+	{
+		Error = TEXT("需要 /Game 下与当前角色同骨架的动作，帧率 30 或 60，预热 0 到 600 帧。");
+		return nullptr;
+	}
+	TArray<FMMDPhysicsRigidBodyData> Bodies;
+	TArray<FMMDPhysicsJointData> Joints;
+	if (!GetMMDPhysicsBakeData(Mesh, FString(), Bodies, Joints, Error)) return nullptr;
+	if (Profile) Profile->Apply(Bodies, Joints);
+	const FReferenceSkeleton& Bones = Mesh->GetRefSkeleton();
+	const int32 Frames = FMath::Max(1, FMath::CeilToInt(Source->GetPlayLength() * Rate));
+	if (int64(Frames + 1) * Bones.GetNum() > 16000000)
+	{
+		Error = TEXT("动作过长，请缩短或分段后烘焙。");
+		return nullptr;
+	}
+	TArray<TArray<FTransform>> Local;
+	if (!BuildLocalTransformsFromAnimSequence(Source, Bones, Rate, Frames + 1, Local, Error)) return nullptr;
+	FMMDPhysicsSimulator Simulator;
+	if (!Simulator.InitializeFromPMX(Bodies, Joints, Component))
+	{
+		Error = TEXT("刚体初始化失败。");
+		return nullptr;
+	}
+	Simulator.ConfigureSimulation(1.f / 60.f, 4);
+	if (Profile) Simulator.ConfigureEnvironment(Profile->Gravity, Profile->bFloor);
+	TArray<FTransform> Pose;
+	const FTransform ToWorld = Component->GetComponentTransform();
+	FScopedSlowTask Task(Frames + Warmup + 1, FText::FromString(TEXT("逐帧烘焙 MMD 物理")));
+	Task.MakeDialogDelayed(0.5f, true);
+	for (int32 Frame = -Warmup; Frame <= Frames; ++Frame)
+	{
+		if (Task.ShouldCancel()) { Error = TEXT("已取消物理烘焙。"); return nullptr; }
+		Task.EnterProgressFrame();
+		BuildComponentTransformsForFrame(Bones, Local, FMath::Max(Frame, 0), Pose);
+		Simulator.TickMMDPhysicsOnComponentTransforms(Pose, ToWorld, 1.f / Rate);
+		if (Frame >= 0) WriteComponentTransformsToLocalFrame(Bones, Pose, Frame, Local);
+	}
+	return CreatePhysicsBakedAnimSequence(Source, Mesh, Bones, Local, Rate, Frames, Error);
 }
 #endif
 
@@ -3597,7 +3646,32 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 		return;
 	}
 
-	TArray<VMDCameraKeyframe> CameraKeys = VMDParser.VMDInfo.CameraKeyframes;
+	FString Error;
+	ULevelSequence* LevelSequence = MMDStudioFileDrop::ImportCamera(SelectedFile, VMDParser.VMDInfo.CameraKeyframes, Error);
+	if (!LevelSequence)
+	{
+		ShowImportProgress(Error, EMMDMessageType::Error);
+		return;
+	}
+	const int32 MaxFrame = LevelSequence->GetMovieScene()->GetPlaybackRange().GetUpperBoundValue().Value - 1;
+	OnComposerCameraChanged(FAssetData(LevelSequence));
+
+	if (UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+	{
+		AssetEditorSubsystem->OpenEditorForAsset(LevelSequence);
+	}
+
+	ShowImportProgress(
+		FString::Printf(TEXT("VMD 相机已导入并用于合成：%s | CameraKeys=%d | MaxFrame=%d"), *LevelSequence->GetPathName(), VMDParser.VMDInfo.CameraKeyframes.Num(), MaxFrame),
+		EMMDMessageType::Success);
+#else
+	ShowImportProgress(TEXT("VMD camera import is editor-only."), EMMDMessageType::Error);
+#endif
+}
+
+ULevelSequence* MMDStudioFileDrop::ImportCamera(const FString& SelectedFile, TArray<VMDCameraKeyframe> CameraKeys, FString& Error)
+{
+	if (CameraKeys.IsEmpty()) { Error = TEXT("VMD 缺少相机帧。"); return nullptr; }
 	CameraKeys.Sort([](const VMDCameraKeyframe& A, const VMDCameraKeyframe& B)
 	{
 		return A.FrameNumber < B.FrameNumber;
@@ -3606,6 +3680,7 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 	int32 MaxFrame = 0;
 	for (const VMDCameraKeyframe& Keyframe : CameraKeys)
 	{
+		if (Keyframe.FrameNumber >= MAX_int32) { Error = TEXT("相机帧号超出序列范围。"); return nullptr; }
 		MaxFrame = FMath::Max(MaxFrame, static_cast<int32>(Keyframe.FrameNumber));
 	}
 	const int32 DurationFrames = FMath::Max(MaxFrame + 1, 1);
@@ -3614,8 +3689,8 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 	UWorld* EditorWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
 	if (!EditorWorld)
 	{
-		ShowImportProgress(TEXT("No active editor level found for VMD camera import."), EMMDMessageType::Error);
-		return;
+		Error = TEXT("No active editor level found for VMD camera import.");
+		return nullptr;
 	}
 
 	FString UniquePackageName;
@@ -3629,23 +3704,23 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 	UPackage* Package = CreatePackage(*UniquePackageName);
 	if (!Package)
 	{
-		ShowImportProgress(TEXT("Failed to create LevelSequence package."), EMMDMessageType::Error);
-		return;
+		Error = TEXT("Failed to create LevelSequence package.");
+		return nullptr;
 	}
 
 	ULevelSequence* LevelSequence = NewObject<ULevelSequence>(Package, *UniqueAssetName, RF_Public | RF_Standalone);
 	if (!LevelSequence)
 	{
-		ShowImportProgress(TEXT("Failed to create LevelSequence asset."), EMMDMessageType::Error);
-		return;
+		Error = TEXT("Failed to create LevelSequence asset.");
+		return nullptr;
 	}
 	LevelSequence->Initialize();
 
 	UMovieScene* MovieScene = LevelSequence->GetMovieScene();
 	if (!MovieScene)
 	{
-		ShowImportProgress(TEXT("Failed to create MovieScene."), EMMDMessageType::Error);
-		return;
+		Error = TEXT("Failed to create MovieScene.");
+		return nullptr;
 	}
 
 	ConfigureMMDMovieSceneTiming(MovieScene, DurationFrames);
@@ -3657,8 +3732,8 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 		ACameraActor* CameraTemplateActor = NewObject<ACameraActor>(MovieScene, ACameraActor::StaticClass(), CameraTemplateName, RF_Transactional);
 		if (!CameraTemplateActor)
 		{
-			ShowImportProgress(TEXT("Failed to create spawnable camera template."), EMMDMessageType::Error);
-			return;
+			Error = TEXT("Failed to create spawnable camera template.");
+			return nullptr;
 		}
 		CameraTemplateActor->SetActorLabel(FString::Printf(TEXT("MMD_%s_Camera"), *CleanBaseName));
 		CameraTemplateActor->SetActorTransform(FirstTransform);
@@ -3666,8 +3741,8 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 		UCameraComponent* CameraComponent = CameraTemplateActor->GetCameraComponent();
 		if (!CameraComponent)
 		{
-			ShowImportProgress(TEXT("Failed to find camera component."), EMMDMessageType::Error);
-			return;
+			Error = TEXT("Failed to find camera component.");
+			return nullptr;
 		}
 		CameraComponent->SetAspectRatio(16.0f / 9.0f);
 		CameraComponent->SetAspectRatioAxisConstraint(EAspectRatioAxisConstraint::AspectRatio_MaintainYFOV);
@@ -3677,8 +3752,8 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 		const FGuid CameraGuid = MovieScene->AddSpawnable(CameraTemplateActor->GetActorLabel(), *CameraTemplateActor);
 		if (!CameraGuid.IsValid())
 		{
-			ShowImportProgress(TEXT("Failed to create spawnable camera binding."), EMMDMessageType::Error);
-			return;
+			Error = TEXT("Failed to create spawnable camera binding.");
+			return nullptr;
 		}
 
 		if (UMovieSceneSpawnTrack* SpawnTrack = MovieScene->AddTrack<UMovieSceneSpawnTrack>(CameraGuid))
@@ -3760,22 +3835,25 @@ void MMDImportSetting::ImportVMDCameraAnimation()
 	SaveArgs.bWarnOfLongFilename = false;
 	if (!UPackage::SavePackage(Package, LevelSequence, *PackageFilePath, SaveArgs))
 	{
-		ShowImportProgress(FString::Printf(TEXT("Failed to save VMD camera LevelSequence: %s."), *PackageFilePath), EMMDMessageType::Error);
-		return;
+		Error = FString::Printf(TEXT("Failed to save VMD camera LevelSequence: %s."), *PackageFilePath);
+		return nullptr;
 	}
-	OnComposerCameraChanged(FAssetData(LevelSequence));
+	return LevelSequence;
+}
 
-	if (UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+bool MMDStudioFileDrop::AttachCamera(ULevelSequence* Camera, ULevelSequence* Target, const FTransform& RootTransform, FString& Error)
+{
+	UMovieScene* Scene = Target ? Target->GetMovieScene() : nullptr;
+	if (!Scene || Scene->IsReadOnly() || Scene->GetCameraCutTrack() || !Scene->GetPlaybackRange().HasLowerBound()
+		|| Scene->GetPlaybackRange().GetLowerBoundValue().Value != 0 || !Scene->GetPlaybackRange().HasUpperBound())
 	{
-		AssetEditorSubsystem->OpenEditorForAsset(LevelSequence);
+		Error = TEXT("保留已有切镜或锁定、非零起点的序列。");
+		return false;
 	}
-
-	ShowImportProgress(
-		FString::Printf(TEXT("VMD 相机已导入并用于合成：%s | CameraKeys=%d | MaxFrame=%d"), *LevelSequence->GetPathName(), CameraKeys.Num(), MaxFrame),
-		EMMDMessageType::Success);
-#else
-	ShowImportProgress(TEXT("VMD camera import is editor-only."), EMMDMessageType::Error);
-#endif
+	const FScopedTransaction Transaction(NSLOCTEXT("MMDStudio", "AttachVMDCamera", "导入 VMD 镜头"));
+	Target->Modify();
+	Scene->Modify();
+	return InlineCameraSequenceIntoMaster(Camera, Target, Scene->GetPlaybackRange().GetUpperBoundValue().Value, RootTransform, Error);
 }
 void MMDImportSetting::ShowImportProgress(const FString& Message, EMMDMessageType Type)
 {

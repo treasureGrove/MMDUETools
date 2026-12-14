@@ -1,4 +1,6 @@
 #include "MMDMaterialPickerMode.h"
+#include "Studio/MMDStudioPhysics.h"
+#include "Studio/MMDStudioService.h"
 
 #include "Actors/AMMDActor.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -191,6 +193,7 @@ void FMMDMaterialPickerMode::ClearOverlay()
 	}
 
 	PickedMaterialSlot = -1;
+	bStudioPick = false;
 	LastPrimarySlot = -1;
 	LastHitSlots.Reset();
 	CycleIndex = 0;
@@ -199,6 +202,7 @@ void FMMDMaterialPickerMode::ClearOverlay()
 
 void FMMDMaterialPickerMode::Tick(FEditorViewportClient* ViewportClient, float DeltaTime)
 {
+	if (bStudioPick && MMDStudio::VisiblePage() != MMDStudio::EPage::Materials) ClearOverlay();
 	if (OverlayMesh && SourceMesh)
 	{
 		// 每帧同步 overlay 姿势和变换，跟随源网格动画
@@ -224,8 +228,24 @@ void FMMDMaterialPickerMode::AddReferencedObjects(FReferenceCollector& Collector
 	FEdMode::AddReferencedObjects(Collector);
 }
 
+int32 FMMDMaterialPickerMode::GetPickedSlot(const USkeletalMeshComponent* Component) const
+{
+	return Component && Component == SourceMesh.Get() ? PickedMaterialSlot : INDEX_NONE;
+}
+
+void FMMDMaterialPickerMode::Render(const FSceneView* View, FViewport* Viewport, FPrimitiveDrawInterface* PDI)
+{
+	FEdMode::Render(View, Viewport, PDI);
+	const auto Page = MMDStudio::VisiblePage();
+	if (Page == MMDStudio::EPage::Physics || Page == MMDStudio::EPage::Hidden) MMDStudioPhysics::Draw(PDI);
+}
+
 bool FMMDMaterialPickerMode::HandleClick(FEditorViewportClient* InViewportClient, HHitProxy* HitProxy, const FViewportClick& Click)
 {
+	const auto Page = MMDStudio::VisiblePage();
+	if ((Page == MMDStudio::EPage::Physics || Page == MMDStudio::EPage::Hidden) && MMDStudioPhysics::Pick(HitProxy, Click)) return true;
+	if (Page != MMDStudio::EPage::Hidden && Page != MMDStudio::EPage::Materials) return false;
+	if (Click.GetKey() != EKeys::LeftMouseButton || Click.IsControlDown() || Click.IsShiftDown() || Click.IsAltDown()) return false;
 	if (!InViewportClient || !InViewportClient->GetWorld())
 	{
 		return true;
@@ -241,7 +261,7 @@ bool FMMDMaterialPickerMode::HandleClick(FEditorViewportClient* InViewportClient
 	{
 		SkelMesh = SourceMesh;
 	}
-	if (!SkelMesh || !SkelMesh->GetOwner() || !SkelMesh->GetOwner()->IsA<AMMDActor>())
+	if (!SkelMesh || !SkelMesh->GetOwner() || !SkelMesh->GetOwner()->IsA<AMMDActor>() || !SkelMesh->GetOwner()->IsSelected())
 	{
 		ClearOverlay(); // 没点中角色 → 还原
 		return false;
@@ -387,6 +407,13 @@ bool FMMDMaterialPickerMode::HandleClick(FEditorViewportClient* InViewportClient
 	LastPrimarySlot = HitSlots[0];
 
 	const int32 MaterialSlot = HitSlots[CycleIndex];
+	// 材质页已显示部位与材质，保留当前焦点，避免自动弹出内容浏览器和重复通知。
+	bStudioPick = Page == MMDStudio::EPage::Materials;
+	if (bStudioPick)
+	{
+		ApplyHighlight(SkelMesh, MaterialSlot);
+		return true;
+	}
 
 	// 1. 原材质（替换前取）
 	UMaterialInterface* RealMat = SkelMesh->GetMaterial(MaterialSlot);
@@ -435,7 +462,7 @@ void FMMDMaterialPickerMode::FFactory::OnSelectionChanged(FEditorModeTools& Mode
 	AActor* SelectedActor = nullptr;
 	if (USelection* Sel = ModeTools.GetSelectedActors())
 	{
-		SelectedActor = Sel->GetTop<AActor>();
+		SelectedActor = Sel->Num() == 1 ? Sel->GetTop<AActor>() : nullptr;
 	}
 
 	const bool bShouldEnter = Cast<AMMDActor>(SelectedActor) != nullptr;

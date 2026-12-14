@@ -1,6 +1,8 @@
 # 插件文档入口
 
-整理于 2026-11-04。
+2026-12-14 更新制作工作台入口。
+
+第一次制作可从 [MMD Studio 工作台](MMD_STUDIO_WORKBENCH.md) 开始。打开 **窗口 → MMD Studio 制作工作台**，先拖角色，再拖动作。界面和 [本机 CLI / MCP](MMD_STUDIO_WORKBENCH.md#让-ai-操作当前编辑器) 共用当前关卡。
 
 渲染先读[当前架构](RENDERING_ARCHITECTURE.md)。终末地 V2 已使用 Substrate packed 材质缓冲与原生逐灯后端；Reference／旧材质的 Unlit 兼容路径单独存在。不要把其中一条路径泛化为全插件现状。
 

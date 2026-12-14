@@ -8,6 +8,7 @@
 #include "LevelEditor.h"
 #include "Misc/CoreDelegates.h"
 #include "MMDImportSetting.h"
+#include "Studio/MMDStudioService.h"
 #include "Misc/Paths.h"
 #include "HAL/IConsoleManager.h"
 
@@ -25,6 +26,9 @@
 #endif
 
 static const FName Ue5MMDToolsTabName("Ue5MMDTools");
+static const FName MMDStudioTabName("MMDStudioWorkbench");
+static FAutoConsoleCommand OpenStudioCommand(TEXT("MMD.Studio"), TEXT("打开关卡制作工作台"),
+	FConsoleCommandDelegate::CreateLambda([](){ FGlobalTabmanager::Get()->TryInvokeTab(MMDStudioTabName); }));
 
 // 控制台命令：MMD.OpenPanel —— 打开 MMD 工具面板（供脚本/MCP 验证用）
 static FAutoConsoleCommand CmdMMDOpenPanel(
@@ -90,6 +94,15 @@ void FUe5MMDToolsEditorModule::OnPostEngineInit()
 			FOnSpawnTab::CreateRaw(this, &FUe5MMDToolsEditorModule::OnSpawnPluginTab))
 		.SetDisplayName(LOCTEXT("FUe5MMDToolsTabTitle", "Ue5MMDTools"))
 		.SetMenuType(ETabSpawnerMenuType::Hidden);
+	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(MMDStudioTabName,
+		FOnSpawnTab::CreateLambda([](const FSpawnTabArgs&)
+		{
+			auto Tab = SNew(SDockTab).TabRole(ETabRole::NomadTab);
+			Tab->SetContent(MMDStudio::MakePanel(Tab));
+			return Tab;
+		}))
+		.SetDisplayName(LOCTEXT("MMDStudioWorkbench", "MMD Studio 制作工作台")).SetMenuType(ETabSpawnerMenuType::Hidden);
+	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioLive"))) MMDStudio::Listen(true);
 	bEditorUIInitialized = true;
 }
 
@@ -109,6 +122,8 @@ void FUe5MMDToolsEditorModule::ShutdownModule()
 		return;
 	}
 	bEditorUIInitialized = false;
+	MMDStudio::Shutdown();
+	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(MMDStudioTabName);
 
 #if WITH_EDITOR
 	FEditorModeRegistry::Get().UnregisterMode(FMMDMaterialPickerMode::EM_MaterialPicker);
@@ -139,6 +154,9 @@ void FUe5MMDToolsEditorModule::RegisterMenus()
 	{
 		UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
 		FToolMenuSection& Section = Menu->FindOrAddSection("WindowLayout");
+		Section.AddMenuEntry(MMDStudioTabName, LOCTEXT("MMDStudioWorkbench", "MMD Studio 制作工作台"),
+			LOCTEXT("MMDStudioDesc", "在当前关卡编辑角色、材质、物理和序列"), FSlateIcon(),
+			FUIAction(FExecuteAction::CreateLambda([](){ FGlobalTabmanager::Get()->TryInvokeTab(MMDStudioTabName); })));
 		Section.AddMenuEntryWithCommandList(
 			FUe5MMDToolsCommands::Get().OpenPluginWindow, PluginCommands);
 	}

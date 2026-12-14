@@ -6,6 +6,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Import/MMDModelDataAsset.h"
 #include "Import/MMDPhysicsDataUtils.h"
+#include "Physics/MMDPhysicsProfile.h"
 #include "Misc/Paths.h"
 #include "UObject/UnrealType.h"
 
@@ -22,7 +23,11 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 
 	virtual void PreUpdate(UAnimInstance* Instance, float DeltaSeconds) override
 	{
-		FAnimSingleNodeInstanceProxy::PreUpdate(Instance, IsPlaying() ? DeltaSeconds : 0.0f);
+		const auto* Settings = Instance->GetSkelMeshComponent() ? Instance->GetSkelMeshComponent()->GetAssetUserData<UMMDPhysicsProfile>() : nullptr;
+		if (Settings && Settings->Mesh != Instance->GetSkelMeshComponent()->GetSkeletalMeshAsset()) Settings = nullptr;
+		const bool bSimulatePaused = Settings && Settings->Mode == EMMDPhysicsMode::Always;
+		bHoldPausedPose = Settings && Settings->Mode == EMMDPhysicsMode::Playback && !IsPlaying();
+		FAnimSingleNodeInstanceProxy::PreUpdate(Instance, IsPlaying() || bSimulatePaused ? DeltaSeconds : 0.0f);
 		UMMDPhysicsPlaybackAnimInstance* Playback = CastChecked<UMMDPhysicsPlaybackAnimInstance>(Instance);
 		AnimationLength = Playback->GetLength();
 		USkeletalMeshComponent* Component = Playback->GetSkelMeshComponent();
@@ -48,6 +53,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 			PhysicsNode.Initialize_AnyThread(FAnimationInitializeContext(this));
 			bNodeInitialized = PhysicsNode.bIsInitialized;
 		}
+		if (bNodeInitialized) PhysicsNode.PreUpdate(Instance);
 	}
 
 	virtual bool Evaluate(FPoseContext& Output) override
@@ -73,7 +79,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		}
 		PreviousTime = PlaybackTime;
 		bHasPreviousTime = true;
-		if (!bNodeInitialized)
+		if (!bNodeInitialized || (!PhysicsNode.ShouldEvaluateProfile() && (!bHoldPausedPose || LastPhysicsTransforms.IsEmpty())))
 		{
 			return bEvaluated;
 		}
@@ -85,7 +91,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		FComponentSpacePoseContext ComponentPose(this);
 		ComponentPose.Pose.InitPose(Output.Pose);
 		// 暂停保留最后的物理姿态，避免每帧继续推进 Bullet 或突然回到参考姿态。
-		if (IsPlaying() || LastPhysicsTransforms.IsEmpty())
+		if (IsPlaying() || PhysicsNode.IsAlwaysProfile() || LastPhysicsTransforms.IsEmpty())
 		{
 			LastPhysicsTransforms.Reset();
 			PhysicsNode.EvaluateSkeletalControl_AnyThread(ComponentPose, LastPhysicsTransforms);
@@ -113,6 +119,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 	TArray<FBoneTransform> LastPhysicsTransforms;
 	uint32 Revision = 0;
 	bool bPhysicsEnabled = true;
+	bool bHoldPausedPose = false;
 	bool bNodeInitialized = false;
 	bool bPendingReset = false;
 	bool bHasPreviousTime = false;

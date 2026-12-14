@@ -36,10 +36,13 @@ public:
 	virtual ~FMMDMaterialPickerMode();
 
 	virtual bool HandleClick(FEditorViewportClient* InViewportClient, HHitProxy* HitProxy, const FViewportClick& Click) override;
+	virtual void Render(const FSceneView* View, FViewport* Viewport, FPrimitiveDrawInterface* PDI) override;
 	virtual void Tick(FEditorViewportClient* ViewportClient, float DeltaTime) override;
 	virtual void Exit() override;
 	virtual bool IsCompatibleWith(FEditorModeID OtherModeID) const override;
+	virtual bool RequiresLegacyViewportInteractions() const override { return false; }
 	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
+	int32 GetPickedSlot(const USkeletalMeshComponent* Component) const;
 
 	/** 自动进入/退出用的工厂：选中 AMMDActor 进入，否则退出 */
 	class FFactory : public IEditorModeFactory
@@ -64,6 +67,7 @@ private:
 	TObjectPtr<UPoseableMeshComponent> OverlayMesh;
 	TObjectPtr<USkeletalMeshComponent> SourceMesh;
 	int32 PickedMaterialSlot = -1;
+	bool bStudioPick = false;
 
 	/** 进入拾取模式时备份原 SelectionOutlineColor，退出时恢复 */
 	bool bColorOverridden = false;

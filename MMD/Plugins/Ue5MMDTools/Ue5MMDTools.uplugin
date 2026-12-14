@@ -29,6 +29,11 @@
 	],
 	"Plugins": [
 		{
+			"Name": "MovieRenderPipeline",
+			"Enabled": true,
+			"TargetAllowList": [ "Editor" ]
+		},
+		{
 			"Name": "LevelSequenceEditor",
 			"Enabled": true,
 			"TargetAllowList": [

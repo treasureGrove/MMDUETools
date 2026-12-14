@@ -63,6 +63,8 @@ public:
   /*  void GameThreadTick(float DeltaSeconds);*/
 
     void ConfigureSimulation(float InFixedTimeStep, int32 InMaxSubSteps);
+    void ConfigureEnvironment(float Gravity, bool bFloor);
+    static FTransform ModelTransform(const FVector& Position, const FVector& Rotation);
     void InitializeBulletWorld();
     void InitializeRigidBody(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid);
     void InitializeJoints(const TArray<FMMDPhysicsJointData>& SaveJoint);
@@ -109,6 +111,8 @@ private:
     float MaxDeltaSeconds = 1.f / 15.f;
 
     bool bFirstSyncDone = false;
+    btStaticPlaneShape* FloorShape = nullptr;
+    btRigidBody* FloorBody = nullptr;
 
 	TArray<BulletMMDRigidRuntime> BulletRigidsRuntime;
     //TArray<BulletMMDJointsRuntime>

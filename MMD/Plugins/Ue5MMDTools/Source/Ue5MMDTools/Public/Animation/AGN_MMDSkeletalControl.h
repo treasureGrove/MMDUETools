@@ -89,7 +89,14 @@ public:
     virtual void InitializeBoneReferences(const FBoneContainer& RequiredBones) override;
     virtual void EvaluateSkeletalControl_AnyThread(FComponentSpacePoseContext& Output, TArray<FBoneTransform>& OutBoneTransforms) override;
     virtual void Initialize_AnyThread(const FAnimationInitializeContext& Context) override;
+    virtual bool HasPreUpdate() const override { return true; }
+    virtual void PreUpdate(const UAnimInstance* Instance) override;
+    bool ShouldEvaluateProfile() const { return bProfileActive; }
+    bool IsAlwaysProfile() const { return bProfileAlways; }
 private:
+	FGuid AppliedProfileRevision;
+	bool bProfileActive = true;
+	bool bProfileAlways = false;
 	TSharedPtr<FMMDPhysicsSimulator, ESPMode::ThreadSafe> SimulatorPtr;
     bool bSimulatorInitialized = false;
     static void BuildBoneWorldArray(FComponentSpacePoseContext& Output, TArray<FTransform>& OutWorld);

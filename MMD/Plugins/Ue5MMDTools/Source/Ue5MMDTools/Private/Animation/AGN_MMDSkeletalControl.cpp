@@ -2,6 +2,9 @@
 #include "AGN_MMDSkeletalControl.h"
 #include "TPMXParser.h"
 #include "Animation/AnimInstanceProxy.h"
+#include "Animation/AnimSingleNodeInstance.h"
+#include "Physics/MMDPhysicsProfile.h"
+#include "Engine/World.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "AnimationRuntime.h"     
@@ -26,7 +29,7 @@ void FAGN_MMDSkeletalControl::EvaluateSkeletalControl_AnyThread(
     FComponentSpacePoseContext& Output,
     TArray<FBoneTransform>& OutBoneTransforms)
 {   
-    if (!bEnablePhysics || RigidBodySaveDataArray.IsEmpty())
+    if (!bEnablePhysics || !bProfileActive || RigidBodySaveDataArray.IsEmpty())
     {
         return;
     }
@@ -44,6 +47,9 @@ void FAGN_MMDSkeletalControl::EvaluateSkeletalControl_AnyThread(
 void FAGN_MMDSkeletalControl::Initialize_AnyThread(const FAnimationInitializeContext& Context)
 {
 	FAnimNode_SkeletalControlBase::Initialize_AnyThread(Context);
+	AppliedProfileRevision.Invalidate();
+	bProfileActive = true;
+	bProfileAlways = false;
 
 	// 无物理模型正常透传；独立刚体可以没有关节。
 	if (RigidBodySaveDataArray.IsEmpty())
@@ -60,6 +66,31 @@ void FAGN_MMDSkeletalControl::Initialize_AnyThread(const FAnimationInitializeCon
         Context.AnimInstanceProxy->GetSkelMeshComponent());
     SimulatorPtr->ConfigureSimulation(FixedTimeStep, MaxSubSteps);
 }
+void FAGN_MMDSkeletalControl::PreUpdate(const UAnimInstance* Instance)
+{
+	USkeletalMeshComponent* Component = Instance ? Instance->GetSkelMeshComponent() : nullptr;
+	if (!Component || !SimulatorPtr || RigidBodySaveDataArray.IsEmpty()) return;
+	const auto* Profile = Component->GetAssetUserData<UMMDPhysicsProfile>();
+	if (Profile && Profile->Mesh != Component->GetSkeletalMeshAsset()) Profile = nullptr;
+	const auto* Single = Cast<UAnimSingleNodeInstance>(Instance);
+	const bool bPlaying = Single ? Single->IsPlaying() : (Component->GetWorld() && Component->GetWorld()->IsGameWorld());
+	const bool bActive = !Profile || Profile->ShouldSimulate(bPlaying);
+	const FGuid Revision = Profile ? Profile->Revision : FGuid();
+	bProfileAlways = Profile && Profile->Mode == EMMDPhysicsMode::Always;
+	// 在游戏线程应用实例覆盖。撤销、切换模式或恢复原始数据均重新同步初始姿态。
+	// 单动画暂停时保留模拟器，继续播放从上一物理帧推进。
+	if (Revision != AppliedProfileRevision || (!Single && bActive && !bProfileActive))
+	{
+		TArray<FMMDPhysicsRigidBodyData> Bodies = RigidBodySaveDataArray;
+		TArray<FMMDPhysicsJointData> Joints = JointSaveDataArray;
+		if (Profile) Profile->Apply(Bodies, Joints);
+		bIsInitialized = SimulatorPtr->InitializeFromPMX(Bodies, Joints, Component);
+		if (Profile) SimulatorPtr->ConfigureEnvironment(Profile->Gravity, Profile->bFloor);
+		AppliedProfileRevision = Revision;
+	}
+	bProfileActive = bActive;
+}
+
 void FAGN_MMDSkeletalControl::InitializeBoneReferences(const FBoneContainer& RequiredBones)
 {
    

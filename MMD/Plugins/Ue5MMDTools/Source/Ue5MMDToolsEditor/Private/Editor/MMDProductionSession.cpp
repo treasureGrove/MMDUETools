@@ -5,37 +5,72 @@
 #include "Editor.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
-#include "EngineUtils.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "LevelSequence.h"
+#include "LevelSequenceEditorBlueprintLibrary.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "MovieScene.h"
+#include "MovieSceneObjectBindingID.h"
+#include "MovieSceneSpawnable.h"
+#include "MovieSceneSpawnableAnnotation.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageRenderPreset.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Animation/Skeleton.h"
+#include "Misc/AutomationTest.h"
+#include "PreviewScene.h"
+#endif
+
 namespace
 {
-	int32 ApplyProductionCharacterPresetInWorld(UWorld* World, const FString& TargetMeshPath, UMMDStageRenderPreset* Preset)
+	FGuid FindProductionCharacterBinding(ULevelSequence* Sequence, const FString& MeshPath)
 	{
-		if (!World || !Preset) return 0;
-		int32 AppliedCount = 0;
-		for (TActorIterator<ASkeletalMeshActor> It(World); It; ++It)
+		UMovieScene* Scene = Sequence ? Sequence->GetMovieScene() : nullptr;
+		if (!Scene || MeshPath.IsEmpty()) return {};
+		FGuid Found;
+		for (int32 Index = 0; Index < Scene->GetSpawnableCount(); ++Index)
 		{
-			USkeletalMeshComponent* Component = It->GetSkeletalMeshComponent();
-			USkeletalMesh* MeshAsset = Component ? Component->GetSkeletalMeshAsset() : nullptr;
-			if (!MeshAsset) continue;
-			if (!TargetMeshPath.IsEmpty() && MeshAsset->GetPathName() != TargetMeshPath) continue;
-			if (UMMDStageLibrary::ApplyCharacterRenderPreset(Component, Preset))
-			{
-				++AppliedCount;
-			}
+			FMovieSceneSpawnable& Spawnable = Scene->GetSpawnable(Index);
+			auto* Template = Cast<ASkeletalMeshActor>(Spawnable.GetObjectTemplate());
+			const auto* Component = Template ? Template->GetSkeletalMeshComponent() : nullptr;
+			const auto* Mesh = Component ? Component->GetSkeletalMeshAsset() : nullptr;
+			if (!Mesh || Mesh->GetPathName() != MeshPath) continue;
+			if (Found.IsValid()) return {};
+			Found = Spawnable.GetGuid();
 		}
-		return AppliedCount;
+		return Found;
+	}
+
+	USkeletalMeshComponent* ResolveProductionCharacter(UWorld* World, ULevelSequence* Sequence, const FGuid& Binding,
+		const FString& MeshPath, const TArray<UObject*>& BoundObjects)
+	{
+		if (BoundObjects.Num() != 1 || !World || !Sequence || !Binding.IsValid()) return nullptr;
+		auto* Actor = Cast<ASkeletalMeshActor>(BoundObjects[0]);
+		if (!IsValid(Actor) || Actor->GetWorld() != World) return nullptr;
+		// 绑定可能被重定向到关卡里已有的同模型角色，仅恢复本序列生成的实例。
+		const auto Spawn = FMovieSceneSpawnableAnnotation::Find(Actor);
+		if (!Spawn || Spawn->OriginatingSequence.Get() != Sequence || Spawn->ObjectBindingID != Binding) return nullptr;
+		auto* Component = Actor->GetSkeletalMeshComponent();
+		const auto* Mesh = Component ? Component->GetSkeletalMeshAsset() : nullptr;
+		return Mesh && Mesh->GetPathName() == MeshPath ? Component : nullptr;
+	}
+
+	bool ApplyProductionCharacterPreset(UWorld* World, ULevelSequence* Sequence, const FGuid& Binding,
+		const FString& MeshPath, UMMDStageRenderPreset* Preset)
+	{
+		using FEditor = ULevelSequenceEditorBlueprintLibrary;
+		if (!GEditor || GEditor->PlayWorld || !World || World != GEditor->GetEditorWorldContext().World()
+			|| FEditor::GetCurrentLevelSequence() != Sequence || FEditor::GetFocusedLevelSequence() != Sequence) return false;
+		auto* Component = ResolveProductionCharacter(World, Sequence, Binding, MeshPath,
+			FEditor::GetBoundObjects(UE::MovieScene::FRelativeObjectBindingID(Binding)));
+		return Component && UMMDStageLibrary::ApplyCharacterRenderPreset(Component, Preset);
 	}
 
 	bool ReadProductionDirectory(const TSharedPtr<FJsonObject>& Report, const TCHAR* Field, const FString& Output, FString& Directory)
@@ -142,19 +177,27 @@ namespace
 			&& !CharacterPreset.Equals(TEXT("Original"), ESearchCase::IgnoreCase)
 			&& !CharacterPreset.Equals(TEXT("None"), ESearchCase::IgnoreCase))
 		{
-			if (UMMDStageRenderPreset* PresetObj = LoadObject<UMMDStageRenderPreset>(nullptr, *CharacterPreset))
+			const FGuid Binding = FindProductionCharacterBinding(Sequence, MeshPath);
+			if (!Binding.IsValid())
+			{
+				UE_LOG(LogTemp, Warning, TEXT("[MMD.OpenProduction] 作品中未能确定唯一角色绑定，跳过风格恢复：%s"), *SequencePath);
+			}
+			else if (UMMDStageRenderPreset* PresetObj = LoadObject<UMMDStageRenderPreset>(nullptr, *CharacterPreset))
 			{
 				UWorld* EditorWorld = GEditor->GetEditorWorldContext().World();
-				if (ApplyProductionCharacterPresetInWorld(EditorWorld, MeshPath, PresetObj) == 0)
+				if (!ApplyProductionCharacterPreset(EditorWorld, Sequence, Binding, MeshPath, PresetObj))
 				{
 					TWeakObjectPtr<UWorld> WeakWorld(EditorWorld);
+					TWeakObjectPtr<ULevelSequence> WeakSequence(Sequence);
 					TWeakObjectPtr<UMMDStageRenderPreset> WeakPreset(PresetObj);
-					TSharedRef<int32> RemainingTries = MakeShared<int32>(12);
 					FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
-						[WeakWorld, WeakPreset, MeshPath, RemainingTries](float) -> bool
+						[WeakWorld, WeakSequence, WeakPreset, Binding, MeshPath, RemainingTries = 12](float) mutable -> bool
 						{
-							if (!WeakWorld.IsValid() || !WeakPreset.IsValid() || --(*RemainingTries) < 0) return false;
-							return ApplyProductionCharacterPresetInWorld(WeakWorld.Get(), MeshPath, WeakPreset.Get()) == 0;
+							if (!WeakWorld.IsValid() || !WeakSequence.IsValid() || !WeakPreset.IsValid()) return false;
+							if (ApplyProductionCharacterPreset(WeakWorld.Get(), WeakSequence.Get(), Binding, MeshPath, WeakPreset.Get())) return false;
+							if (--RemainingTries > 0) return true;
+							UE_LOG(LogTemp, Warning, TEXT("[MMD.OpenProduction] 未能对当前序列的唯一角色实例恢复风格：%s"), *MeshPath);
+							return false;
 						}), 0.05f);
 				}
 			}
@@ -167,3 +210,48 @@ namespace
 		TEXT("MMD.OpenProduction <OutputDir> [-NoPreset]：挂载本地样片报告并打开可编辑 LevelSequence（默认同步应用报告记录的角色风格预设）。"),
 		FConsoleCommandWithArgsDelegate::CreateStatic(&OpenMMDProduction));
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDProductionBindingTest, "Ue5MMDTools.Studio.ProductionBinding",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDProductionBindingTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene::ConstructionValues Values;
+	Values.SetCreateDefaultLighting(false).SetCreatePhysicsScene(false).SetEditor(true);
+	FPreviewScene Preview(Values);
+	UWorld* World = Preview.GetWorld();
+	if (!TestNotNull(TEXT("隔离编辑世界"), World)) return false;
+	ULevelSequence* Sequence = NewObject<ULevelSequence>();
+	Sequence->Initialize();
+	UMovieScene* Scene = Sequence->GetMovieScene();
+	USkeletalMesh* Mesh = NewObject<USkeletalMesh>();
+	Mesh->SetSkeleton(NewObject<USkeleton>());
+	const FString MeshPath = Mesh->GetPathName();
+	auto* Template = NewObject<ASkeletalMeshActor>(Scene, NAME_None, RF_Transactional);
+	Template->GetSkeletalMeshComponent()->SetSkeletalMeshAsset(Mesh);
+	const FGuid Binding = Scene->AddSpawnable(TEXT("作品角色"), *Template);
+	if (!TestTrue(TEXT("按作品模板匹配唯一绑定"), Binding.IsValid() && FindProductionCharacterBinding(Sequence, MeshPath) == Binding)) return false;
+	TestFalse(TEXT("缺少网格路径时不猜测绑定"), FindProductionCharacterBinding(Sequence, FString()).IsValid());
+	auto* Neighbor = World->SpawnActor<ASkeletalMeshActor>();
+	auto* Character = World->SpawnActor<ASkeletalMeshActor>();
+	if (!TestNotNull(TEXT("关卡同模型角色"), Neighbor) || !TestNotNull(TEXT("作品角色"), Character)) return false;
+	for (ASkeletalMeshActor* Actor : {Neighbor, Character})
+	{
+		Actor->GetSkeletalMeshComponent()->UnregisterComponent();
+		Actor->GetSkeletalMeshComponent()->SetSkeletalMeshAsset(Mesh);
+	}
+	FMovieSceneSpawnableAnnotation::Add(Character, Binding, MovieSceneSequenceID::Root, Sequence);
+	TestNull(TEXT("角色未生成时不寻找相邻角色"), ResolveProductionCharacter(World, Sequence, Binding, MeshPath, {}));
+	TestNull(TEXT("重定向到同网格的关卡角色也不修改"), ResolveProductionCharacter(World, Sequence, Binding, MeshPath, {Neighbor}));
+	TestNull(TEXT("同一绑定包含多个对象时不批量修改"), ResolveProductionCharacter(World, Sequence, Binding, MeshPath, {Neighbor, Character}));
+	TestNull(TEXT("跳过不同的绑定 ID"), ResolveProductionCharacter(World, Sequence, FGuid::NewGuid(), MeshPath, {Character}));
+	TestNull(TEXT("跳过其他序列的实例"), ResolveProductionCharacter(World, NewObject<ULevelSequence>(), Binding, MeshPath, {Character}));
+	TestTrue(TEXT("只恢复本序列实际生成的角色"), ResolveProductionCharacter(World, Sequence, Binding, MeshPath, {Character}) == Character->GetSkeletalMeshComponent());
+	auto* Other = NewObject<ASkeletalMeshActor>(Scene, NAME_None, RF_Transactional);
+	Other->GetSkeletalMeshComponent()->SetSkeletalMeshAsset(Mesh);
+	Scene->AddSpawnable(TEXT("第二个同模型角色"), *Other);
+	TestFalse(TEXT("同网格绑定不唯一时不自动恢复"), FindProductionCharacterBinding(Sequence, MeshPath).IsValid());
+	return true;
+}
+#endif

@@ -623,7 +623,8 @@ bool FMMDPreviewMovieTest::RunTest(const FString& Parameters)
 			CustomSnapshot.Audio = TEXT("D:/Fixture/song.wav");
 			CustomSnapshot.Duration = 6.5;
 			const FString CustomArgs = CustomSnapshot.BuildArguments(TEXT("D:/Fixture Path/create.ps1"), TEXT("D:/UE"), TEXT("D:/Project/MMD.uproject"), TEXT("D:/Output"));
-			TestTrue(TEXT("可选相机、音频与裁剪时长参数正确构造"), CustomArgs.Contains(TEXT("-CameraMode Auto -Camera \"D:/Fixture/camera.vmd\""))
+			TestTrue(TEXT("可选相机、音频与裁剪时长参数正确构造"), CustomArgs.Contains(TEXT("-CameraMode Vmd -Camera \"D:/Fixture/camera.vmd\""))
+				&& !CustomArgs.Contains(TEXT("-CameraLocation")) && !CustomArgs.Contains(TEXT("-CameraRotation")) && !CustomArgs.Contains(TEXT("-CameraFOV"))
 				&& CustomArgs.Contains(TEXT("-Audio \"D:/Fixture/song.wav\""))
 				&& CustomArgs.Contains(TEXT("-Duration 6.500000")));
 		}

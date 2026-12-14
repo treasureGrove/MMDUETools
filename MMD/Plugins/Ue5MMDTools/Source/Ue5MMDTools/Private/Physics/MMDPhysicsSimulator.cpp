@@ -38,7 +38,7 @@ static FORCEINLINE btTransform UEToBullet(const FTransform& UE, float UnitScale 
     Out.setRotation(BtQuat);
     return Out;
 }
-static FTransform PMXDataToUETransform(const FVector& Position, const FVector& Rotation)
+FTransform FMMDPhysicsSimulator::ModelTransform(const FVector& Position, const FVector& Rotation)
 {
     // PMX Position → UE
     FVector UEPos = FVector(
@@ -155,6 +155,27 @@ void FMMDPhysicsSimulator::ConfigureSimulation(float InFixedTimeStep, int32 InMa
     MaxDeltaSeconds = FMath::Max(1.f / 15.f, FixedTimeStep * MaxSubSteps);
 }
 
+void FMMDPhysicsSimulator::ConfigureEnvironment(float Gravity, bool bFloor)
+{
+    if (!DynamicsWorld) return;
+    DynamicsWorld->setGravity(btVector3(0.f, -Gravity, 0.f));
+    if (bFloor && !FloorBody)
+    {
+        // 世界坐标 Z=0，沿用 MMM 的第 16 碰撞组。
+        FloorShape = new btStaticPlaneShape(btVector3(0, 1, 0), 0.f);
+        FloorBody = new btRigidBody(0.f, nullptr, FloorShape);
+        DynamicsWorld->addRigidBody(FloorBody, 1 << 15, 0xffff);
+    }
+    else if (!bFloor && FloorBody)
+    {
+        DynamicsWorld->removeRigidBody(FloorBody);
+        delete FloorBody;
+        FloorBody = nullptr;
+        delete FloorShape;
+        FloorShape = nullptr;
+    }
+}
+
 void FMMDPhysicsSimulator::InitializeBulletWorld()
 {
     CollisionConfiguration = new btDefaultCollisionConfiguration();
@@ -209,7 +230,7 @@ void FMMDPhysicsSimulator::InitializeRigidBody(const TArray<FMMDPhysicsRigidBody
         NewRigidBody.Shape = CreateCollisionShape(Rigid);
 		NewRigidBody.RelatedBoneIndex = Rigid.RelatedBoneIndex;
         // 1) 刚体世界 Transform（UE，cm）——PMX 刚体位置是模型空间（不是骨骼局部）
-        const FTransform RigidCS = PMXDataToUETransform(Rigid.ShapePosition, Rigid.ShapeRotation);
+        const FTransform RigidCS = ModelTransform(Rigid.ShapePosition, Rigid.ShapeRotation);
         const FTransform RigidWS = RigidCS * C2W;
 
         // 2) 骨骼世界 Transform（UE，cm）
@@ -337,7 +358,7 @@ void FMMDPhysicsSimulator::InitializeJoints(const TArray<FMMDPhysicsJointData>& 
             continue;
         }
         const FTransform C2W = OwnerSkelComp ? OwnerSkelComp->GetComponentTransform() : FTransform::Identity;
-        const FTransform JointUE = PMXDataToUETransform(Joint.Position, Joint.Rotation) * C2W;
+        const FTransform JointUE = ModelTransform(Joint.Position, Joint.Rotation) * C2W;
 
         const btTransform JointTr = UEToBullet(JointUE, UE_CM_PER_M);
 
@@ -647,6 +668,7 @@ void FMMDPhysicsSimulator::StepSimulationMMD(float DeltaSeconds)
 
 void FMMDPhysicsSimulator::Shutdown()
 {
+    if (FloorBody) ConfigureEnvironment(9.8f, false);
     if (DynamicsWorld)
     {
         for (btGeneric6DofSpringConstraint* C : BulletJoints)

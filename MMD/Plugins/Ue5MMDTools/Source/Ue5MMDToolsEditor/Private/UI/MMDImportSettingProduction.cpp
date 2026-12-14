@@ -99,7 +99,7 @@ FString FMMDPreviewMovieRequest::BuildArguments(const FString& Script, const FSt
 	const auto& Backend = MMDEndfieldNativeBackend::GetStatus();
 	const bool bAsset = !AnimationAsset.IsEmpty();
 	const FString CameraArgs = !Camera.IsEmpty()
-		? FString::Printf(TEXT("-CameraMode Auto -Camera \"%s\" "), *Camera)
+		? FString::Printf(TEXT("-CameraMode Vmd -Camera \"%s\" "), *Camera)
 		: FString::Printf(
 			TEXT("-CameraMode Fixed -CameraLocation \"X=%.9f Y=%.9f Z=%.9f\" -CameraRotation \"P=%.9f Y=%.9f R=%.9f\" -CameraFOV %.9f "),
 			Location.X, Location.Y, Location.Z, Rotation.Pitch, Rotation.Yaw, Rotation.Roll, HorizontalFOV);

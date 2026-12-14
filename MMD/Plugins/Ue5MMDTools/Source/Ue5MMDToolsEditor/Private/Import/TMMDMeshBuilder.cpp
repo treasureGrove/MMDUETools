@@ -4988,6 +4988,9 @@ TSharedPtr<FMMDAsyncMeshImportHandle> TMMDMeshBuilder::ImportSkeletalMeshFromPMX
 	State->AssetName = AssetName;
 	State->PMXPath = FPaths::GetPath(PMXFilePath);
 	State->PMXModelName = FPaths::GetBaseFilename(PMXFilePath);
+	// 调用方显式指定了规范化的模型目录时，材质也放在这个目录内，避免空格、连字符导致分散写盘。
+	const FString ModelFolder = FixMMDName(State->PMXModelName);
+	if (PackagePath == TEXT("/Game/MMDModels/") + ModelFolder) State->PMXModelName = ModelFolder;
 	State->OnFinished = MoveTemp(OnFinished);
 	State->ImportData = MakeUnique<FSkeletalMeshImportData>();
 	GetActiveMMDAsyncImport() = State;

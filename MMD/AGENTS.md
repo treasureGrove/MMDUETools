@@ -2,6 +2,10 @@
 
 2026-10-19：先读 [当前渲染架构](Plugins/Ue5MMDTools/Docs/RENDERING_ARCHITECTURE.md)。终末地 V2 与迁移后的暖暖共用 Substrate packed 材质缓冲、延迟逐灯及原生 GI／阴影入口，风格响应与 Profile 独立；Reference／旧材质的 Unlit 兼容路径单独存在。共享后端现为v15／Cooked协议15，旧暖暖实验已被用户否决，不能引用其截图当作新结果。父目录 AGENTS 的旧 LightDataRT 全局摘要已替换，历史交接不作为当前架构或会话授权。
 
+## MMD Studio 工作台
+
+2026-12-14 新增[工作台使用与验证](Plugins/Ue5MMDTools/Docs/MMD_STUDIO_WORKBENCH.md)。编辑器实现位于 `Source/Ue5MMDToolsEditor/Private/Studio/`，场景、材质、物理、输出四页与本机 CLI / MCP 共用关卡操作。运行时物理覆盖在 `UMMDPhysicsProfile` 上，保留 PMX 原数据。工作台使用 UE 方向光、CineCamera、Sequencer 和 MRQ，未变更原生 shader 协议。材质槽换父材质不包含专用风格整套 Profile 与 Face 绑定。旧角色工坊与离线导入仍保留。
+
 # AI Model Routing
 
 This repository uses the following routing rules for any future AI/LLM task selection.
