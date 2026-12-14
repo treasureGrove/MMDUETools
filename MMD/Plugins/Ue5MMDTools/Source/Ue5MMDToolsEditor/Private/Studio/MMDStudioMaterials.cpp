@@ -16,6 +16,7 @@
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameters.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/PackageName.h"
@@ -26,6 +27,7 @@
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #if WITH_DEV_AUTOMATION_TESTS
+#include "Animation/Skeleton.h"
 #include "Misc/AutomationTest.h"
 #endif
 
@@ -419,14 +421,75 @@ namespace Private
 		GEditor->RedrawLevelEditingViewports();
 	}
 
-	bool ChangeSlots(USkeletalMeshComponent* Component, const FString& Action, const FJsonObject& Args, FJsonObject& Result, FString& Error)
+	bool ReadSlot(USkeletalMeshComponent* Component, const FJsonObject& Args, int32& Slot, FString& Error)
 	{
 		const int32 Count = Component->GetSkeletalMeshAsset()->GetMaterials().Num();
 		double Requested = -1;
 		if (!Args.HasTypedField<EJson::Number>(TEXT("slot")) || !Args.TryGetNumberField(TEXT("slot"), Requested)
 			|| !(Requested >= 0 && Requested < Count) || Requested != static_cast<int32>(Requested))
 			return Fail(Error, TEXT("请指定有效的整数材质槽 slot，从 0 开始。"));
-		const int32 Slot = static_cast<int32>(Requested);
+		Slot = static_cast<int32>(Requested);
+		return true;
+	}
+
+	struct FReplacementPlan
+	{
+		UMaterialInterface* Parent = nullptr;
+		bool bCreate = false;
+		bool bBlendChanged = false;
+		TArray<FTransfer> Changes;
+	};
+
+	bool PrepareReplacements(USkeletalMeshComponent* Component, int32 Slot, const FJsonObject& Args,
+		bool bReset, bool bPreview, FReplacementPlan& Plan, FString& Error)
+	{
+		const int32 Count = Component->GetSkeletalMeshAsset()->GetMaterials().Num();
+		bool bSameRole = false;
+		if (Args.HasField(TEXT("same_role")) && !Args.TryGetBoolField(TEXT("same_role"), bSameRole)) return Fail(Error, TEXT("same_role 必须为布尔值。"));
+		const EMMDMaterialRole Role = UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Slot);
+		if (bSameRole && Role == EMMDMaterialRole::Generic) return Fail(Error, TEXT("通用槽未识别出具体部位，请取消同类替换。"));
+		UMaterialInterface*& Parent = Plan.Parent;
+		FString Mode = TEXT("parent"), SourceBase, DestBase;
+		if (!bReset)
+		{
+			FString Path;
+			if ((Args.HasField(TEXT("mode")) && !Args.TryGetStringField(TEXT("mode"), Mode)) || (Mode != TEXT("parent") && Mode != TEXT("direct")))
+				return Fail(Error, TEXT("mode 仅支持 parent 或 direct。"));
+			if (!Args.TryGetStringField(TEXT("material"), Path) || Path.Len() >= NAME_SIZE || !FPackageName::IsValidObjectPath(Path) || !Path.Contains(TEXT(".")) || Path.Contains(TEXT(":")))
+				return Fail(Error, TEXT("请提供完整材质资产路径，如 /Game/Looks/M_Linen.M_Linen。"));
+			if ((Args.HasField(TEXT("base_parameter")) && !Args.TryGetStringField(TEXT("base_parameter"), DestBase))
+				|| (Args.HasField(TEXT("source_base_parameter")) && !Args.TryGetStringField(TEXT("source_base_parameter"), SourceBase))
+				|| DestBase.Len() >= NAME_SIZE || SourceBase.Len() >= NAME_SIZE) return Fail(Error, TEXT("底图参数名无效。"));
+			Parent = LoadObject<UMaterialInterface>(nullptr, *Path, nullptr, LOAD_Quiet | LOAD_NoWarn);
+			const UMaterial* Base = Parent ? Parent->GetMaterial() : nullptr;
+			if (!Base || !Parent->IsAsset() || Parent->HasAnyFlags(RF_Transient) || Base->MaterialDomain != MD_Surface)
+				return Fail(Error, TEXT("请使用有效的 UE 表面材质或材质实例。"));
+			// 缩略图不得触发 UE 自动写入骨骼网格使用标记。
+			if (!Base->GetUsageByFlag(MATUSAGE_SkeletalMesh) && (bPreview || !Base->bAutomaticallySetUsageInEditor))
+				return Fail(Error, TEXT("目标材质不支持骨骼网格，请在父材质中启用 Used with Skeletal Mesh。"));
+		}
+		Plan.bCreate = !bReset && Mode == TEXT("parent");
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			if (Index != Slot && (!bSameRole || Role != UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Index))) continue;
+			FTransfer& Change = Plan.Changes.AddDefaulted_GetRef();
+			Change.Slot = Index;
+			Change.Replacement = Parent;
+			UMaterialInterface* Source = Component->GetMaterial(Index);
+			Plan.bBlendChanged |= Parent && Source && Source->GetBlendMode() != Parent->GetBlendMode();
+			if (Plan.bCreate && !PrepareTransfer(Source, Parent, SourceBase, DestBase, Change, Error))
+			{
+				Error = FString::Printf(TEXT("槽 %d · %s"), Index, *Error);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool ChangeSlots(USkeletalMeshComponent* Component, const FString& Action, const FJsonObject& Args, FJsonObject& Result, FString& Error)
+	{
+		int32 Slot;
+		if (!ReadSlot(Component, Args, Slot, Error)) return false;
 		Result.SetNumberField(TEXT("slot"), Slot);
 		if (Action == TEXT("material.parameters"))
 		{
@@ -457,54 +520,15 @@ namespace Private
 			else Result.SetArrayField(TEXT("value"), ColorArray(Change.Tint));
 			return true;
 		}
-		const bool bReset = Action == TEXT("material.reset");
-		bool bSameRole = false;
-		if (Args.HasField(TEXT("same_role")) && !Args.TryGetBoolField(TEXT("same_role"), bSameRole)) return Fail(Error, TEXT("same_role 必须为布尔值。"));
-		const EMMDMaterialRole Role = UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Slot);
-		if (bSameRole && Role == EMMDMaterialRole::Generic) return Fail(Error, TEXT("通用槽未识别出具体部位，请取消同类替换。"));
-		UMaterialInterface* Parent = nullptr;
-		FString Mode = TEXT("parent"), SourceBase, DestBase;
-		if (!bReset)
-		{
-			FString Path;
-			if ((Args.HasField(TEXT("mode")) && !Args.TryGetStringField(TEXT("mode"), Mode)) || (Mode != TEXT("parent") && Mode != TEXT("direct")))
-				return Fail(Error, TEXT("mode 仅支持 parent 或 direct。"));
-			if (!Args.TryGetStringField(TEXT("material"), Path) || Path.Len() >= NAME_SIZE || !FPackageName::IsValidObjectPath(Path) || !Path.Contains(TEXT(".")) || Path.Contains(TEXT(":")))
-				return Fail(Error, TEXT("请提供完整材质资产路径，如 /Game/Looks/M_Linen.M_Linen。"));
-			if ((Args.HasField(TEXT("base_parameter")) && !Args.TryGetStringField(TEXT("base_parameter"), DestBase))
-				|| (Args.HasField(TEXT("source_base_parameter")) && !Args.TryGetStringField(TEXT("source_base_parameter"), SourceBase))
-				|| DestBase.Len() >= NAME_SIZE || SourceBase.Len() >= NAME_SIZE) return Fail(Error, TEXT("底图参数名无效。"));
-			Parent = LoadObject<UMaterialInterface>(nullptr, *Path, nullptr, LOAD_Quiet | LOAD_NoWarn);
-			const UMaterial* Base = Parent ? Parent->GetMaterial() : nullptr;
-			if (!Base || !Parent->IsAsset() || Parent->HasAnyFlags(RF_Transient) || Base->MaterialDomain != MD_Surface)
-				return Fail(Error, TEXT("请使用有效的 UE 表面材质或材质实例。"));
-			if (!Base->GetUsageByFlag(MATUSAGE_SkeletalMesh) && !Base->bAutomaticallySetUsageInEditor)
-				return Fail(Error, TEXT("目标材质不支持骨骼网格，请在父材质中启用 Used with Skeletal Mesh。"));
-		}
-		const bool bCreate = !bReset && Mode == TEXT("parent");
-		bool bBlendChanged = false;
-		TArray<FTransfer> Changes;
-		for (int32 Index = 0; Index < Count; ++Index)
-		{
-			if (Index != Slot && (!bSameRole || Role != UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Index))) continue;
-			FTransfer& Change = Changes.AddDefaulted_GetRef();
-			Change.Slot = Index;
-			Change.Replacement = Parent;
-			UMaterialInterface* Source = Component->GetMaterial(Index);
-			bBlendChanged |= Parent && Source && Source->GetBlendMode() != Parent->GetBlendMode();
-			if (bCreate && !PrepareTransfer(Source, Parent, SourceBase, DestBase, Change, Error))
-			{
-				Error = FString::Printf(TEXT("槽 %d · %s"), Index, *Error);
-				return false;
-			}
-		}
+		FReplacementPlan Plan;
+		if (!PrepareReplacements(Component, Slot, Args, Action == TEXT("material.reset"), false, Plan, Error)) return false;
 		// 先校验整组，再创建唯一实例。撤销只回退角色绑定，保留用户可以继续编辑的资产。
 		TArray<FString> Created;
-		if (bCreate)
+		if (Plan.bCreate)
 		{
-			for (FTransfer& Change : Changes)
+			for (FTransfer& Change : Plan.Changes)
 			{
-				if (!SaveInstance(Parent, Change, Error))
+				if (!SaveInstance(Plan.Parent, Change, Error))
 				{
 					if (!Created.IsEmpty()) Error += TEXT("。角色未改动，已保存的实例仍在 /Game/MMDStudio/Materials。");
 					Result.SetArrayField(TEXT("created"), Strings(Created));
@@ -513,12 +537,39 @@ namespace Private
 				Created.Add(Change.Replacement->GetPathName());
 			}
 		}
-		BindChanges(Component, Changes);
+		BindChanges(Component, Plan.Changes);
 		Result.SetArrayField(TEXT("created"), Strings(Created));
-		Result.SetNumberField(TEXT("changed"), Changes.Num());
-		Result.SetBoolField(TEXT("blend_changed"), bBlendChanged);
+		Result.SetNumberField(TEXT("changed"), Plan.Changes.Num());
+		Result.SetBoolField(TEXT("blend_changed"), Plan.bBlendChanged);
 		return true;
 	}
+}
+
+bool PreparePreview(USkeletalMeshComponent* Source, USkinnedMeshComponent* Preview, const FJsonObject& Args, FString& Error)
+{
+	Error.Reset();
+	if (!IsInGameThread() || !IsValid(Source) || !IsValid(Preview) || Preview == Source || !Preview->HasAnyFlags(RF_Transient)
+		|| !Source->GetSkeletalMeshAsset() || Preview->GetSkinnedAsset() != Source->GetSkeletalMeshAsset())
+		return Private::Fail(Error, TEXT("材质预览需要相同骨骼网格的临时副本。"));
+	int32 Slot;
+	Private::FReplacementPlan Plan;
+	if (!Private::ReadSlot(Source, Args, Slot, Error) || !Private::PrepareReplacements(Source, Slot, Args, false, true, Plan, Error))
+		return false;
+	if (Plan.bCreate)
+	{
+		for (Private::FTransfer& Change : Plan.Changes)
+		{
+			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Plan.Parent, Preview);
+			if (!Instance) return Private::Fail(Error, TEXT("无法创建临时材质实例。"));
+			Instance->SetFlags(RF_Transient);
+			for (const auto& Pair : Change.Textures) Instance->SetTextureParameterValue(Pair.Key, Pair.Value);
+			if (!Change.TintParameter.IsNone()) Instance->SetVectorParameterValue(Change.TintParameter, Change.Tint);
+			if (Change.Scalar.IsSet()) Instance->SetScalarParameterValue(Change.ScalarParameter, Change.Scalar.GetValue());
+			Change.Replacement = Instance;
+		}
+	}
+	for (const Private::FTransfer& Change : Plan.Changes) Preview->SetMaterial(Change.Slot, Change.Replacement);
+	return true;
 }
 
 bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result, FString& Error)
@@ -585,6 +636,63 @@ bool FMMDStudioMaterialTest::RunTest(const FString& Parameters)
 	Args.SetStringField(TEXT("actor"), TEXT(""));
 	TestFalse(TEXT("空路径不允许回退到选择"), MMDStudioMaterials::Execute(TEXT("material.reset"), Args, Result, Error));
 	TestFalse(TEXT("非法操作被拒绝"), MMDStudioMaterials::Execute(TEXT("material.invalid"), Args, Result, Error));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioMaterialPreviewTest, "Ue5MMDTools.Studio.MaterialPreview",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioMaterialPreviewTest::RunTest(const FString& Parameters)
+{
+	using MMDStudioMaterials::PreparePreview;
+	UMaterialInterface* Parent = LoadObject<UMaterialInterface>(nullptr, TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMDStandard_Translucent.M_MMDStandard_Translucent"));
+	UTexture* Texture = LoadObject<UTexture>(nullptr, TEXT("/Engine/EngineResources/Black.Black"));
+	if (!TestNotNull(TEXT("经典透明材质"), Parent) || !TestNotNull(TEXT("底图"), Texture)) return false;
+	const bool bDirty = Parent->GetOutermost()->IsDirty();
+	const FLinearColor Tint(.2f, .6f, .4f);
+	USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+	Mesh->SetSkeleton(NewObject<USkeleton>(GetTransientPackage(), NAME_None, RF_Transient));
+	auto* Source = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
+	auto* Preview = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
+	auto* Original = UMaterialInstanceDynamic::Create(Parent, Source);
+	Original->SetTextureParameterValue(TEXT("BaseColorMap"), Texture);
+	Original->SetVectorParameterValue(TEXT("DiffuseColor"), Tint);
+	Original->SetScalarParameterValue(TEXT("Opacity"), .5f);
+	for (const TCHAR* Name : { TEXT("Hair"), TEXT("Hair"), TEXT("Face") })
+	{
+		FSkeletalMaterial& Slot = Mesh->GetMaterials().AddDefaulted_GetRef();
+		Slot.MaterialSlotName = FName(Name);
+		Slot.MaterialInterface = Original;
+	}
+	Source->SetSkeletalMesh(Mesh);
+	Preview->SetSkeletalMesh(Mesh);
+	FJsonObject Args;
+	FString Error;
+	Args.SetNumberField(TEXT("slot"), 0);
+	Args.SetStringField(TEXT("material"), Parent->GetPathName());
+	TestFalse(TEXT("拒绝把源组件当作副本"), PreparePreview(Source, Source, Args, Error));
+	if (!PreparePreview(Source, Preview, Args, Error)) { AddError(Error); return false; }
+	auto* Instance = Cast<UMaterialInstanceDynamic>(Preview->GetMaterial(0));
+	if (!TestTrue(TEXT("预览只创建临时动态实例"), Instance && Instance != Original && Instance->HasAnyFlags(RF_Transient)
+		&& Instance->GetOuter() == Preview && Instance->Parent == Parent)) return false;
+	UTexture* ActualTexture = nullptr;
+	FLinearColor ActualTint;
+	float Opacity = 0.f;
+	TestTrue(TEXT("预览保留底图、底色与透明度"),
+		Instance->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("BaseColorMap")), ActualTexture) && ActualTexture == Texture
+		&& Instance->GetVectorParameterValue(FHashedMaterialParameterInfo(TEXT("DiffuseColor")), ActualTint) && Tint.Equals(ActualTint)
+		&& Instance->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("Opacity")), Opacity) && Opacity == .5f);
+	TestTrue(TEXT("默认只预览目标槽"), Preview->GetMaterial(1) == Original);
+	Args.SetStringField(TEXT("base_parameter"), TEXT("Missing"));
+	TestFalse(TEXT("预览遵循手动贴图映射的校验"), PreparePreview(Source, Preview, Args, Error));
+	TestTrue(TEXT("校验失败不修改预览"), Preview->GetMaterial(0) == Instance);
+	Args.RemoveField(TEXT("base_parameter"));
+	Args.SetStringField(TEXT("mode"), TEXT("direct"));
+	Args.SetBoolField(TEXT("same_role"), true);
+	if (!PreparePreview(Source, Preview, Args, Error)) { AddError(Error); return false; }
+	TestTrue(TEXT("直接替换覆盖同类槽"), Preview->GetMaterial(0) == Parent && Preview->GetMaterial(1) == Parent && Preview->GetMaterial(2) == Original);
+	TestTrue(TEXT("源组件、网格和父材质未修改"), Source->GetNumOverrideMaterials() == 0 && Source->GetMaterial(0) == Original
+		&& Mesh->GetMaterials()[0].MaterialInterface == Original && Parent->GetOutermost()->IsDirty() == bDirty);
 	return true;
 }
 

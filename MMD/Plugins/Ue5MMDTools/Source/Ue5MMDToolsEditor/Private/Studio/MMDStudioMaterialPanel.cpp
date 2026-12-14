@@ -1,8 +1,8 @@
 #include "Studio/MMDStudioMaterials.h"
+#include "Studio/MMDStudioMaterialPortrait.h"
 #include "Studio/MMDStudioMaterialLibrary.h"
 #include "Studio/MMDStudioMaterialPack.h"
 #include "AssetRegistry/IAssetRegistry.h"
-#include "AssetThumbnail.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "ContentBrowserModule.h"
 #include "ContentBrowserItemPath.h"
@@ -19,7 +19,6 @@
 #include "SAssetDropTarget.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Subsystems/AssetEditorSubsystem.h"
-#include "ThumbnailRendering/ThumbnailManager.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
@@ -96,7 +95,7 @@ public:
 					})
 					[SNew(SHorizontalBox)
 						+ SHorizontalBox::Slot().FillWidth(1)
-						[SAssignNew(PartPicker, SComboButton)
+						[SAssignNew(PartPicker, SComboButton).Tag(TEXT("MMDStudio.PartPicker"))
 							.ToolTipText(LOCTEXT("PartsTip", "选择部位，或将材质拖到当前部位。"))
 							.ButtonContent()[SNew(STextBlock).Text_Lambda([this]()
 							{
@@ -121,17 +120,24 @@ public:
 			[SNew(SWrapBox).UseAllottedSize(true)
 				+ SWrapBox::Slot().Padding(0, 2, 10, 2)
 				[SAssignNew(Keep, SCheckBox).IsChecked(ECheckBoxState::Checked)
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState) { ResetPortraits(); })
 					.ToolTipText(LOCTEXT("Transfer", "保留贴图换父材质并保存独立实例。关闭后直接使用选中的共享材质。"))
 					[SNew(STextBlock).Text(LOCTEXT("Keep", "保留贴图"))]]
 				+ SWrapBox::Slot().Padding(0, 2, 10, 2)
 				[SAssignNew(SameRole, SCheckBox).IsEnabled_Lambda([this]() { return HasSlot(); })
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState) { ResetPortraits(); })
 					.ToolTipText(LOCTEXT("BatchTip", "同时更改这个角色的同类槽。通用槽只允许单独更改。"))
 					[SNew(STextBlock).Text(LOCTEXT("Batch", "同类槽"))]]
 				+ SWrapBox::Slot().Padding(0, 2)
 				[SNew(SCheckBox).Visibility_Lambda([this]() { return bRecommended ? EVisibility::Collapsed : EVisibility::Visible; })
 					.IsChecked_Lambda([this]() { return bParentsOnly ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
 					.OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bParentsOnly = State == ECheckBoxState::Checked; RefreshLibrary(); })
-					[SNew(STextBlock).Text(LOCTEXT("ParentsOnly", "只看父材质"))]]]
+					[SNew(STextBlock).Text(LOCTEXT("ParentsOnly", "只看父材质"))]]
+				+ SWrapBox::Slot().Padding(8, 0, 0, 0)
+				[SNew(SButton).Text(LOCTEXT("Recapture", "刷新预览"))
+					.IsEnabled_Lambda([this]() { return Target.IsValid(); })
+					.ToolTipText(LOCTEXT("RecaptureTip", "灯光或姿势改变后，重新拍摄部位。悬停缩略图查看前后对照。"))
+					.OnClicked_Lambda([this]() { ResetPortraits(); return FReply::Handled(); })]]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SAssignNew(Status, STextBlock).AutoWrapText(true)]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 4)
@@ -167,9 +173,11 @@ public:
 				.BodyContent()
 				[
 					SNew(SHorizontalBox)
-					+ SHorizontalBox::Slot().FillWidth(1)[SAssignNew(From, SEditableTextBox).HintText(LOCTEXT("From", "源参数 · 自动"))]
+					+ SHorizontalBox::Slot().FillWidth(1)[SAssignNew(From, SEditableTextBox).HintText(LOCTEXT("From", "源参数 · 自动"))
+						.OnTextChanged_Lambda([this](const FText&) { ResetPortraits(); })]
 					+ SHorizontalBox::Slot().AutoWidth().Padding(5, 0)[SNew(STextBlock).Text(LOCTEXT("Arrow", "→"))]
-					+ SHorizontalBox::Slot().FillWidth(1)[SAssignNew(To, SEditableTextBox).HintText(LOCTEXT("To", "目标参数 · 自动"))]
+					+ SHorizontalBox::Slot().FillWidth(1)[SAssignNew(To, SEditableTextBox).HintText(LOCTEXT("To", "目标参数 · 自动"))
+						.OnTextChanged_Lambda([this](const FText&) { ResetPortraits(); })]
 				]]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 3)
 			[SNew(SExpandableArea).InitiallyCollapsed(true)
@@ -233,6 +241,7 @@ public:
 	virtual void Tick(const FGeometry& Geometry, const double Time, const float Delta) override
 	{
 		SCompoundWidget::Tick(Geometry, Time, Delta);
+		RenderNextPortrait();
 		if (Time < NextRefresh) return;
 		NextRefresh = Time + .2;
 		RefreshSlots();
@@ -357,6 +366,7 @@ private:
 	void FilterTiles()
 	{
 		if (!Library || !Search) return;
+		Frames.Reset();
 		const FString Query = Search->GetText().ToString().TrimStartAndEnd();
 		VisibleItems.Reset();
 		for (const FMaterialItem& Item : LibraryItems)
@@ -374,12 +384,38 @@ private:
 		else EmptyText->SetText(LOCTEXT("NoMaterials", "当前库没有可用材质，请检查目录或材质包。"));
 	}
 
+	void ResetPortraits()
+	{
+		Frames.Reset();
+		for (const auto& Weak : Swatches)
+			if (auto Tile = Weak.Pin()) Tile->Reset();
+	}
+
+	void RenderNextPortrait()
+	{
+		Swatches.RemoveAll([](const auto& W) { return !W.IsValid(); });
+		if (Swatches.IsEmpty() || !GEditor || GEditor->PlayWorld || IsGarbageCollecting()) return;
+		auto* Component = Target.Get();
+		if (Component && (Component->GetSkeletalMeshAsset() != Mesh.Get() || !Mesh.IsValid() || Mesh->IsCompiling())) return;
+		// 仅绘制列表实际创建的行，每帧最多拍一张。编译中的材质让出后续帧。
+		for (int32 Step = 0; Step < Swatches.Num(); ++Step)
+		{
+			NextTile %= Swatches.Num();
+			const auto Tile = Swatches[NextTile++].Pin();
+			if (!Tile || !Tile->IsPending()) continue;
+			const auto& Asset = Tile->GetAsset();
+			const int32 Slot = HasSlot() ? Picked : (Component ? SuggestedPart(Component, Asset.AssetName) : INDEX_NONE);
+			FJsonObject Request;
+			BuildRequest(Request, Slot, &Asset);
+			Tile->Render(Component, Slot, Frames.FindOrAdd(Slot), Request);
+			break;
+		}
+	}
+
 	TSharedRef<ITableRow> MakeTile(FMaterialItem Item, const TSharedRef<STableViewBase>& Owner)
 	{
-		const TSharedRef<FAssetThumbnail> Thumb = MakeShared<FAssetThumbnail>(Item->Asset, 88u, 88u, UThumbnailManager::Get().GetSharedThumbnailPool());
-		FAssetThumbnailConfig Config;
-		Config.ThumbnailLabel = EThumbnailLabel::NoLabel;
-		Config.bAllowHintText = false;
+		const auto Thumb = SNew(SMaterialPortrait, Item->Asset, Item->Label);
+		Swatches.Add(Thumb);
 		return SNew(STableRow<FMaterialItem>, Owner)
 			.Padding(FMargin(3.f)).ToolTipText(FText::FromString(Item->Asset.GetSoftObjectPath().ToString()))
 			.OnDragDetected_Lambda([Item](const FGeometry&, const FPointerEvent& Event)
@@ -389,7 +425,7 @@ private:
 			})
 			[SNew(SVerticalBox)
 				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
-				[SNew(SBox).WidthOverride(88.f).HeightOverride(88.f)[Thumb->MakeThumbnailWidget(Config)]]
+				[SNew(SBox).WidthOverride(88.f).HeightOverride(88.f)[Thumb]]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 				[SNew(STextBlock).Text(Item->Label).Justification(ETextJustify::Center).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]];
 	}
@@ -398,6 +434,19 @@ private:
 	{
 		if (HasSlot()) ChangeSlot(Picked, &Asset);
 		else Status->SetText(LOCTEXT("PickPart", "请先选择角色和部位。"));
+	}
+
+	void BuildRequest(FJsonObject& Args, int32 Index, const FAssetData* Asset) const
+	{
+		Args.SetNumberField(TEXT("slot"), Index);
+		Args.SetBoolField(TEXT("same_role"), SameRole->IsChecked());
+		if (Asset)
+		{
+			Args.SetStringField(TEXT("material"), Asset->GetSoftObjectPath().ToString());
+			Args.SetStringField(TEXT("mode"), Keep->IsChecked() ? TEXT("parent") : TEXT("direct"));
+			Args.SetStringField(TEXT("source_base_parameter"), From->GetText().ToString().TrimStartAndEnd());
+			Args.SetStringField(TEXT("base_parameter"), To->GetText().ToString().TrimStartAndEnd());
+		}
 	}
 
 	void ChangeSlot(int32 Index, const FAssetData* Asset)
@@ -409,15 +458,7 @@ private:
 			Status->SetText(LOCTEXT("Stale", "选择已变化，请在新角色的材质槽上重试。"));
 			return;
 		}
-		Args.SetNumberField(TEXT("slot"), Index);
-		Args.SetBoolField(TEXT("same_role"), SameRole->IsChecked());
-		if (Asset)
-		{
-			Args.SetStringField(TEXT("material"), Asset->GetSoftObjectPath().ToString());
-			Args.SetStringField(TEXT("mode"), Keep->IsChecked() ? TEXT("parent") : TEXT("direct"));
-			Args.SetStringField(TEXT("source_base_parameter"), From->GetText().ToString().TrimStartAndEnd());
-			Args.SetStringField(TEXT("base_parameter"), To->GetText().ToString().TrimStartAndEnd());
-		}
+		BuildRequest(Args, Index, Asset);
 		if (!MMDStudioMaterials::Execute(Asset ? TEXT("material.apply") : TEXT("material.reset"), Args, Result, Error))
 		{
 			Status->SetText(FText::FromString(Error));
@@ -427,6 +468,7 @@ private:
 		if (Asset && Keep->IsChecked()) Message += TEXT(" · 独立实例已保存");
 		if (Result.GetBoolField(TEXT("blend_changed"))) Message += TEXT(" 混合模式已变化，请检查透明边缘。");
 		Status->SetText(FText::FromString(Message));
+		RefreshSlots();
 	}
 
 	bool HasSlot() const
@@ -442,6 +484,8 @@ private:
 	void SelectSlot(int32 Index)
 	{
 		Picked = Index;
+		if (Picked == INDEX_NONE) SameRole->SetIsChecked(ECheckBoxState::Unchecked);
+		ResetPortraits();
 		Status->SetText(FText::GetEmpty());
 		PartPicker->SetIsOpen(false);
 	}
@@ -454,7 +498,7 @@ private:
 			{
 				if (CanDrop(Assets)) { SelectSlot(Index); ChangeSlot(Index, &Assets[0]); }
 			})
-			[SNew(SButton).HAlign(HAlign_Left).Text(Labels[Index])
+			[SNew(SButton).Tag(FName(*FString::Printf(TEXT("MMDStudio.Slot.%d"), Index))).HAlign(HAlign_Left).Text(Labels[Index])
 				.OnClicked_Lambda([this, Index]() { SelectSlot(Index); return FReply::Handled(); })];
 	}
 
@@ -469,10 +513,15 @@ private:
 			Target = Component;
 			Mesh = Current;
 			LastViewportSlot = INDEX_NONE;
+			SameRole->SetIsChecked(ECheckBoxState::Unchecked);
 			SelectSlot(Count == 1 ? 0 : INDEX_NONE);
 			Labels.Reset();
 			Slots->ClearChildren();
-			SameRole->SetIsChecked(ECheckBoxState::Unchecked);
+			if (Count > 1)
+			{
+				Slots->AddSlot().Padding(0, 1)[SNew(SButton).HAlign(HAlign_Left).Text(LOCTEXT("Auto", "自动取景"))
+					.OnClicked_Lambda([this]() { SelectSlot(INDEX_NONE); return FReply::Handled(); })];
+			}
 			for (int32 Index = 0; Index < Count; ++Index)
 			{
 				const EMMDMaterialRole Role = UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Index);
@@ -481,6 +530,16 @@ private:
 				Slots->AddSlot().Padding(0, 1)[MakeRow(Index)];
 			}
 		}
+		// 撤销、细节面板和 CLI 均可能从工作台以外改掉材质绑定。
+		bool bBindingsChanged = Materials.Num() != Count;
+		Materials.SetNum(Count);
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			UMaterialInterface* Bound = Component->GetMaterial(Index);
+			bBindingsChanged |= Materials[Index].Get() != Bound;
+			Materials[Index] = Bound;
+		}
+		if (bBindingsChanged) ResetPortraits();
 		const auto* Picker = Component
 			? GLevelEditorModeTools().GetActiveModeTyped<FMMDMaterialPickerMode>(FMMDMaterialPickerMode::EM_MaterialPicker) : nullptr;
 		const int32 Index = Picker ? Picker->GetPickedSlot(Component) : INDEX_NONE;
@@ -489,14 +548,18 @@ private:
 		if (!Component) Heading->SetText(FText::FromString(Error));
 		else
 		{
-			const FString Hint = HasSlot() ? TEXT("双击材质应用，或拖到部位") : TEXT("在视口点击部位，或从下方选择");
+			const FString Hint = HasSlot() ? TEXT("悬停对比，双击或拖放应用") : TEXT("自动取景 · 悬停对比，选部位后应用");
 			Heading->SetText(FText::FromString(Component->GetOwner()->GetActorLabel() + TEXT("  ·  ") + Hint));
 			Heading->SetToolTipText(FText::FromString(HasSlot() ? GetNameSafe(Component->GetMaterial(Picked)) : FString()));
 		}
 	}
 
 	TWeakObjectPtr<USkeletalMeshComponent> Target;
+	TArray<TWeakPtr<SMaterialPortrait>> Swatches;
+	TMap<int32, FPortrait> Frames;
+	int32 NextTile = 0;
 	TWeakObjectPtr<USkeletalMesh> Mesh;
+	TArray<TWeakObjectPtr<UMaterialInterface>> Materials;
 	TSharedPtr<STextBlock> Heading, Status;
 	TSharedPtr<SCheckBox> Keep, SameRole;
 	TSharedPtr<SEditableTextBox> From, To, NewAssetName;

@@ -1,6 +1,6 @@
 # 经典 MMD 默认着色实拍
 
-2026-12-14 在 Windows 的 UE 5.8.3 / CL58210709 编辑器中捕获并归档。使用项目自带 YYB_AssistantGenWorks_Miku_FF_NoSword.pmx 的测试副本 StudioDancer-G.pmx。以下均为引擎输出。
+2026-12-14 在 Windows 的 UE 5.8.4 / CL58902052 编辑器中捕获并归档。使用项目自带 YYB_AssistantGenWorks_Miku_FF_NoSword.pmx 的测试副本 StudioDancer-G.pmx。以下均为引擎输出。
 
 ## 工作台
 

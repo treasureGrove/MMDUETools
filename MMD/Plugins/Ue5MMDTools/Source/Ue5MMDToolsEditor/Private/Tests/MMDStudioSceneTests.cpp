@@ -1,7 +1,10 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Studio/MMDStudioService.h"
+#include "Studio/MMDStudioMaterialPortrait.h"
 #include "CineCameraActor.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboButton.h"
+#include "Widgets/IToolTip.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "Engine/DirectionalLight.h"
@@ -84,6 +87,32 @@ namespace
 			if (auto Found = FindStudioSwitcher(Children->GetChildAt(Index))) return Found;
 		return nullptr;
 	}
+
+	struct FStudioPortraits
+	{
+		int32 Photos = 0;
+		TSharedPtr<IToolTip> Eye;
+		TSharedPtr<SComboButton> Picker;
+
+		void Find(TSharedRef<SWidget> Widget)
+		{
+			if (Widget->GetType() == TEXT("SComboButton") && Widget->GetTag() == TEXT("MMDStudio.PartPicker"))
+				Picker = StaticCastSharedRef<SComboButton>(Widget);
+			auto* Children = Widget->GetChildren();
+			if (Widget->GetType() == TEXT("SMaterialPortrait"))
+			{
+				// 只有真实角色照片才算完成，排除编译提示和资产缩略图。
+				if (Children->Num() == 1 && Children->GetChildAt(0)->GetType() == TEXT("SMaterialPhoto"))
+				{
+					++Photos;
+					if (StaticCastSharedRef<MMDStudioMaterials::SMaterialPortrait>(Widget)->GetAsset().AssetName == TEXT("M_MMD_Eye"))
+						Eye = Widget->GetToolTip();
+				}
+				return;
+			}
+			for (int32 Index = 0; Index < Children->Num(); ++Index) Find(Children->GetChildAt(Index));
+		}
+	};
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPanelTest, "Ue5MMDTools.Studio.Panel",
@@ -133,9 +162,30 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 			TestTrue(TEXT("保持选中角色"), Target->IsSelected() && GEditor->GetSelectedActorCount() == 1);
 		}, .5f));
 	}
+	const auto Capture = [this, Dir](TSharedRef<SWidget> Widget, const FString& Name)
+	{
+		TArray<FColor> Pixels;
+		FIntVector Size;
+		if (!TestTrue(TEXT("读取面板"), FSlateApplication::Get().TakeScreenshot(Widget, Pixels, Size))) return;
+		for (auto& Pixel : Pixels) Pixel.A = 255;
+		TArray64<uint8> Data;
+		FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Data);
+		TestTrue(TEXT("保存实拍"), FFileHelper::SaveArrayToFile(Data, *(Dir / Name)));
+	};
+	const auto WaitForPhotos = [this, Panel]()
+	{
+		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([Panel]()
+		{
+			FStudioPortraits Tiles;
+			Tiles.Find(Panel);
+			return Tiles.Photos == 8;
+		}, [this](){ AddError(TEXT("等待 8 张常用材质角色实拍超时")); return true; }, 120.f));
+	};
 	for (int32 Index = 0; Index < 4; ++Index)
 	{
 		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Pages, Index](){ Pages->SetActiveWidgetIndex(Index); }));
+		const bool bPortraitTest = Index == 1 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPortraitTest"));
+		if (bPortraitTest) WaitForPhotos();
 		if (Index == 2 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 		{
 			for (FName Tag : {FName("MMDStudio.Preview"), FName("MMDStudio.Stop"), FName("MMDStudio.Bake"), FName("MMDStudio.Replay"), FName("MMDStudio.Stop")})
@@ -152,7 +202,7 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				}, .6f));
 			}
 		}
-		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Index, Dir]()
+		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Index, Capture]()
 		{
 			TestEqual(TEXT("工作台已切换视口交互"), static_cast<int32>(MMDStudio::VisiblePage()), Index);
 			if (Index == 3 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
@@ -160,14 +210,42 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				const AActor* Target = GEditor->GetSelectedActors()->GetTop<AActor>();
 				TestTrue(TEXT("离开物理页时自动结束试播并恢复角色"), Target && !Target->IsTemporarilyHiddenInEditor());
 			}
-			TArray<FColor> Pixels;
-			FIntVector Size;
-			if (!TestTrue(TEXT("读取面板"), FSlateApplication::Get().TakeScreenshot(Panel, Pixels, Size))) return;
-			for (auto& Pixel : Pixels) Pixel.A = 255;
-			TArray64<uint8> Data;
-			FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Data);
-			TestTrue(TEXT("保存实拍"), FFileHelper::SaveArrayToFile(Data, *(Dir / FString::Printf(TEXT("page%d.png"), Index))));
-		}, Index == 1 ? 4.f : 1.f));
+			Capture(Panel, FString::Printf(TEXT("page%d.png"), Index));
+		}, Index == 1 && !bPortraitTest ? 4.f : 1.f));
+		if (bPortraitTest)
+		{
+			const auto Compare = SNew(SWindow).SizingRule(ESizingRule::Autosized).CreateTitleBar(false);
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Compare]()
+			{
+				FStudioPortraits Tiles;
+				Tiles.Find(Panel);
+				if (!TestTrue(TEXT("眼睛预览有放大对照"), Tiles.Eye.IsValid())) return;
+				Compare->SetContent(Tiles.Eye->AsWidget());
+				FSlateApplication::Get().AddWindow(Compare);
+			}));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Compare, Capture]()
+			{
+				if (!Compare->GetNativeWindow()) return;
+				Capture(Compare->GetContent(), TEXT("compare.png"));
+				Compare->RequestDestroyWindow();
+			}, .3f));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			{
+				FStudioPortraits Tiles;
+				Tiles.Find(Panel);
+				if (!TestTrue(TEXT("可打开部位下拉框"), Tiles.Picker.IsValid())) return;
+				Tiles.Picker->SetIsOpen(true);
+				const auto Menu = Tiles.Picker->GetMenuWindow();
+				const auto Slot = Menu ? FindStudioButton(Menu.ToSharedRef(), TEXT("MMDStudio.Slot.0")) : nullptr;
+				if (!TestTrue(TEXT("可以选取第一个材质槽"), Slot.IsValid())) return;
+				Slot->SimulateClick();
+				FStudioPortraits Reset;
+				Reset.Find(Panel);
+				TestEqual(TEXT("选槽后重新取景"), Reset.Photos, 0);
+			}, .2f));
+			WaitForPhotos();
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Panel, Capture]() { Capture(Panel, TEXT("selected.png")); }, .3f));
+		}
 		if (Index == 2 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 		{
 			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
