@@ -1,6 +1,6 @@
 # 插件文档入口
 
-2026-12-14 更新制作工作台入口。
+2026-12-14 新导入的 PMX 默认使用 [MMD 经典材质](Screenshots/2026-12-14-mmd-standard/README.md)。它通过 LightDataRT 与 MMDShadowMapRT 读取 UE 场景灯光和阴影。已有资产保留原有材质。
 
 第一次制作可从 [MMD Studio 工作台](MMD_STUDIO_WORKBENCH.md) 开始。打开 **窗口 → MMD Studio 制作工作台**，先拖角色，再拖动作。界面和 [本机 CLI / MCP](MMD_STUDIO_WORKBENCH.md#让-ai-操作当前编辑器) 共用当前关卡。
 

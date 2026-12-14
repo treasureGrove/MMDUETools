@@ -38,6 +38,7 @@
 #include "Widgets/Text/STextBlock.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+#include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInterface.h"
 #include "Engine/Texture.h"
 #include "Misc/AutomationTest.h"
@@ -405,11 +406,20 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 			if (!TestTrue(TEXT("PMX 来源匹配且包含已导入的刚体"), Meta && Meta->ModelDataAsset
 				&& FPaths::IsSamePath(SourcePath(Mesh), PMX) && !Meta->ModelDataAsset->Rigids.IsEmpty())) return true;
 			int32 MaterialCount = 0, TextureCount = 0;
+			int32 ClassicOpaque = 0, ClassicTranslucent = 0;
+			const bool bCheckClassic = FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClassicTest"));
 			for (const auto& Slot : Mesh->GetMaterials())
 			{
 				const auto* Material = Slot.MaterialInterface.Get();
 				if (!Material || !Material->GetPathName().StartsWith(TEXT("/Game/MMDModels/"))) continue;
 				++MaterialCount;
+				if (bCheckClassic)
+				{
+					const auto* Instance = Cast<UMaterialInstance>(Material);
+					const FName Parent = Instance && Instance->Parent ? Instance->Parent->GetFName() : NAME_None;
+					if (Material->GetBlendMode() == BLEND_Opaque && Parent == TEXT("M_MMDStandard_Opaque")) ++ClassicOpaque;
+					if (Material->GetBlendMode() == BLEND_Translucent && Parent == TEXT("M_MMDStandard_Translucent")) ++ClassicTranslucent;
+				}
 				TestTrue(TEXT("角色材质已落盘"), FPackageName::DoesPackageExist(Material->GetOutermost()->GetName()));
 				UTexture* Texture = nullptr;
 				if (Material->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("BaseColorMap")), Texture)
@@ -420,6 +430,11 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 				}
 			}
 			AddInfo(FString::Printf(TEXT("[MMDStudio.FileDrop] MaterialSlots=%d TexturedSlots=%d"), MaterialCount, TextureCount));
+			if (bCheckClassic)
+			{
+				AddInfo(FString::Printf(TEXT("[MMDStudio.FileDrop] ClassicOpaque=%d ClassicTranslucent=%d"), ClassicOpaque, ClassicTranslucent));
+				TestEqual(TEXT("默认按透明需求绑定经典 MMD 父材质"), ClassicOpaque + ClassicTranslucent, Mesh->GetMaterials().Num());
+			}
 			if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioTexturedTest")))
 				TestTrue(TEXT("带贴图测试模型保留材质和底图"), MaterialCount == Mesh->GetMaterials().Num() && TextureCount > 0);
 			if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioReuseTest"))) return true;

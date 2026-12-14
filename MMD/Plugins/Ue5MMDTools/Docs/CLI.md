@@ -29,7 +29,9 @@
 - 资产固定生成在 `/Game/MMDModels/<PMX 文件名规范化>/`，模型名为非字母数字转下划线。
 - 网格位于 `Model/<名字>`，骨架在 `Skeleton/`，材质与贴图在同级目录。
 - 目标已存在时返回失败并提示；加 `-Force` 才覆盖。
-- `-StandardMaterials` 使用标准材质链导入。
+- 新导入的 PMX 默认使用 MMD 经典着色（`M_MMDStandard_*`），按材质槽选择不透明或透明版本。原有脚本中的 `-StandardMaterials` 仍可使用。
+- 如需按脸、眼、发等部位选择旧父材质，使用 `-LegacyMaterials`。两个开关互斥。已有资产不会自动切换材质，使用 `-Force` 重导时会按本次选择更新。
+- JSON 报告的 `material_mode` 字段记录本次选择的导入模式，取值为 `standard` 或 `legacy`。旧版用 `default` 表示旧模式。
 
 输出示例（节选）：
 
@@ -40,6 +42,7 @@
   "vertices": 351932,
   "triangles": 634970,
   "materials": 38,
+  "material_mode": "standard",
   "bones": 498,
   "morph_targets": 71,
   "asset_count": 14,
@@ -61,16 +64,18 @@
 ## render / validate
 
 ```powershell
-.\ue5mmd.ps1 render -ModelAsset /Game/MMDModels/YYB/Model/YYB -Motion D:\motions\wait.vmd -Output D:\out\movie.mp4
+.\ue5mmd.ps1 render -ModelAsset /Game/MMDModels/YYB/Model/YYB -Motion D:\motions\wait.vmd -Output "$PWD\Saved\Movie01" -CameraMode Showcase
 .\ue5mmd.ps1 validate
 ```
 
-`render` 转发到现有 `MMDCreateMovie`，参数与后台制作一致（`-Preset`、`-Stage`、`-Width`、`-Fps` 等）。`validate` 运行导入与物理自动化测试并写出报告。
+`render` 使用 D3D12 / SM6 离屏运行 `MMDCreateMovie`。请从工程根目录运行示例，输出指定为工程 `Saved` 下的新目录。输出包括 PNG 帧、可编辑作品和 `report.json`。需要 MP4 时参阅[后台制作](MMD_PRODUCTION_WORKFLOW.md)。`validate` 运行导入与物理自动化测试并写出报告。
+
+`MMDCreateMovie` 默认沿用网格已有材质（`-Preset Original`），因此新导入的角色默认保留 MMD 经典着色。需要暖暖风格时，给 `render` 显式传入 `-Preset InfinityNikki`。
 
 ## 退出码与报告
 
 - 退出码 `0`：成功；非 `0`：失败，日志尾部会打印在控制台。
-- 每个子命令都会写 JSON，包含 `success`、`errors`、`warnings` 和 `elapsed_seconds`。
+- 离线渲染报告中的 `character_preset` 记录实际预设。`skeleton_dirty_changed_on_animation_load` 单独记录加载动作时骨架脏标记的变化。`source_asset_dirty_flags_unchanged` 检查制作与写盘阶段。
 - 日志默认在 `Saved/Logs/ue5mmd-<子命令>.log`。
 
 ## 已知限制

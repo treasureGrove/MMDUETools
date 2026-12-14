@@ -525,6 +525,10 @@ bool FMMDMeshImportIntegrationTest::RunTest(const FString& Parameters)
             if (!TestEqual(TEXT("PMX diffuse alpha 保留透明混合"), Instance->GetBlendMode(), BLEND_Translucent)
                 || !TestTrue(TEXT("PMX diffuse alpha 保留 Opacity 参数"), HasScalarOpacity
                     && FMath::IsNearlyEqual(ScalarOpacity, FMath::Clamp(float(Source.DiffuseColor.W), 0.0f, 1.0f), 1.e-6f))) return false;
+            FLinearColor Tint;
+            if (UseStandard && !TestTrue(TEXT("经典透明材质只乘一次 PMX alpha"),
+                Instance->GetVectorParameterValue(FMaterialParameterInfo(TEXT("DiffuseColor")), Tint)
+                && FMath::IsNearlyEqual(Tint.A, 1.0f))) return false;
         }
     }
     if (UseStandard && (!TestEqual(TEXT("真实头发阴影回归有覆盖"), HairShadowChecked, 1)

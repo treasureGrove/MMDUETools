@@ -1,6 +1,6 @@
 // -run=MMDCreateMovie (-ModelDirectory=<Saved 缓存> | -ModelAsset=/Game/...) (-Motion=<VMD> | -AnimationAsset=/Game/...)
 // -Output=<Saved 内空目录> [-Duration=秒] [-Width=1280] [-Height=720] [-Fps=30]
-// [-Preset=InfinityNikki] [-Stage=Studio] [-MaxFrames=帧数] [-Warmup=1]
+// [-Preset=Original] [-Stage=Studio] [-MaxFrames=帧数] [-Warmup=1]
 // [-Physics=0|1] [-PlaybackRate=1] [-ImportVmdMorphs=0|1] [-CameraMode=Fixed -CameraLocation="X=0 Y=500 Z=100" -CameraRotation="P=0 Y=-90 R=0" -CameraFOV=35]
 // 渲染进程需要 -AllowCommandletRendering -RenderOffscreen -d3d12，原生风格还需对应后端启动参数。
 #include "MMDCreateMovieCommandlet.h"
@@ -629,7 +629,7 @@ int32 UMMDCreateMovieCommandlet::Main(const FString& Params)
 	Report->SetStringField(TEXT("error"), TEXT("尚未完成"));
 	Report->SetNumberField(TEXT("frames"), 0);
 	FString ModelDirectory, ModelAssetPath, AnimationAssetPath, MotionPath, FacePath, CameraPath, Output;
-	FString PresetId = TEXT("InfinityNikki"), StageId = TEXT("Studio"), CameraMode = TEXT("Vmd");
+	FString PresetId = TEXT("Original"), StageId = TEXT("Studio"), CameraMode = TEXT("Vmd");
 	FString CameraLocation, CameraRotation, PhysicsOption = TEXT("1"), ImportVmdMorphsOption = TEXT("1");
 	FString Error, ReportPath;
 	int32 Width = 1280, Height = 720, Fps = 30, MaxFrames = 0;
@@ -887,8 +887,8 @@ int32 UMMDCreateMovieCommandlet::Main(const FString& Params)
 		return true;
 	};
 	TrackSource(Mesh.Get());
-	TrackSource(Mesh->GetSkeleton());
 	TrackSource(Model);
+	const bool bSkeletonDirtyBeforeLoad = Mesh->GetSkeleton()->GetOutermost()->IsDirty();
 	Report->SetStringField(TEXT("mesh"), MeshPath);
 	Report->SetNumberField(TEXT("bones"), Mesh->GetRefSkeleton().GetNum());
 	Report->SetNumberField(TEXT("rigid_bodies"), Model ? Model->Rigids.Num() : 0);
@@ -916,7 +916,14 @@ int32 UMMDCreateMovieCommandlet::Main(const FString& Params)
 		{
 			Error = TEXT("AnimationAsset 必须为已经保存、有骨骼轨道且与当前模型使用同一 Skeleton 的 AnimSequence。"); return 1;
 		}
-		TrackSource(SourceAnimation.Get());
+	}
+	// UE 加载已有动作时可能更新骨架元数据，单独记录加载阶段，再检查工作副本和出片流程。
+	Report->SetBoolField(TEXT("skeleton_dirty_changed_on_animation_load"),
+		Mesh->GetSkeleton()->GetOutermost()->IsDirty() != bSkeletonDirtyBeforeLoad);
+	TrackSource(Mesh->GetSkeleton());
+	TrackSource(SourceAnimation.Get());
+	if (bAnimationAsset)
+	{
 		// 压缩和播放只作用于工作副本；后台进程不编辑或保存源动画。
 		Animation.Reset(DuplicateObject<UAnimSequence>(SourceAnimation.Get(), GetTransientPackage(),
 			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("MMDMovieWorkingAnimation"))));

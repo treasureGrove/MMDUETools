@@ -3178,7 +3178,7 @@ static UMaterialInterface* LoadMMDStandardOpaqueParent()      { return LoadMMDBa
 static UMaterialInterface* LoadMMDStandardTranslucentParent() { return LoadMMDBaseParent(TEXT("M_MMDStandard_Translucent")); }
 
 // MMDStandard 材质导入开关（定义；见 TMMDMeshBuilder.h）。
-bool TMMDMeshBuilder::bUseStandardMaterials = false;
+bool TMMDMeshBuilder::bUseStandardMaterials = true;
 
 // MMDStandard 共享 toon 内置 ramp（T_MMDToon01~10，由 Scripts/MMDStandard/CreateToonRampTextures.py 生成）。
 static UTexture2D* LoadSharedToonRamp(int32 ToonNumber)
@@ -3461,7 +3461,7 @@ FString GetMaterialTexturePath(const FPMXMaterial& Material, const PMXDatas& PMX
 	}
 }
 UMaterialInterface* CreateMaterialFromMMDBase(UTexture2D* Texture2D, UTexture2D* MatCapTexture2D, UTexture2D* ToonTexture2D, const FPMXMaterial& PMXMaterial, const FString& MaterialName, const FString& OutPath,
-	const PMXDatas* SourcePMX = nullptr, int32 MaterialIndex = INDEX_NONE) {
+	bool bStandardMaterials, const PMXDatas* SourcePMX = nullptr, int32 MaterialIndex = INDEX_NONE) {
 
 	// 共享图集中的透明眼皮、表情和头发阴影不能由整图透明占比决定；实际使用区才有意义。
 	const float MaterialAlpha = FMath::Clamp(PMXMaterial.DiffuseColor.W, 0.0f, 1.0f);
@@ -3474,10 +3474,11 @@ UMaterialInterface* CreateMaterialFromMMDBase(UTexture2D* Texture2D, UTexture2D*
 
 	// MMDStandard 模式：统一挂通用 toon 父材质（不按部位分流）；加载失败回退现有链路保证不漏连。
 	UMaterialInterface* ParentMaterial = nullptr;
-	if (TMMDMeshBuilder::bUseStandardMaterials)
+	if (bStandardMaterials)
 	{
 		ParentMaterial = bNeedsAlphaEvaluation ? LoadMMDStandardTranslucentParent() : LoadMMDStandardOpaqueParent();
 	}
+	const bool bUsesStandardParent = ParentMaterial != nullptr;
 	if (!ParentMaterial)
 	{
 		ParentMaterial = LoadMMDPartParent(MaterialName, bNeedsAlphaEvaluation);
@@ -3544,8 +3545,7 @@ UMaterialInterface* CreateMaterialFromMMDBase(UTexture2D* Texture2D, UTexture2D*
 		SetScalarParameterIfPresent(MatInst, TEXT("sphere_mode"), 0.0f);
 	}
 
-	// ---- MMDStandard 专属参数（仅开关开启时设置；旧材质链无这些参数会自动跳过）----
-	if (TMMDMeshBuilder::bUseStandardMaterials)
+	if (bUsesStandardParent)
 	{
 		if (ToonTexture2D)
 		{
@@ -3569,7 +3569,10 @@ UMaterialInterface* CreateMaterialFromMMDBase(UTexture2D* Texture2D, UTexture2D*
 
 	// ---- PMX 标量/向量参数 ----
 	// DiffuseColor.RGB 乘到 base_color（材质里 base_color = DiffuseColor × BaseColorMap）
-	SetVectorParameterIfPresent(MatInst, TEXT("DiffuseColor"), FLinearColor(PMXMaterial.DiffuseColor));
+	FLinearColor DiffuseColor(PMXMaterial.DiffuseColor);
+	// 经典透明父材质还会乘 Opacity，PMX 透明度只写一次。
+	if (bUsesStandardParent && bNeedsAlphaEvaluation) DiffuseColor.A = 1.0f;
+	SetVectorParameterIfPresent(MatInst, TEXT("DiffuseColor"), DiffuseColor);
 	SetScalarParameterIfPresent(MatInst, TEXT("specular_power"), PMXMaterial.SpecularPower);
 	SetVectorParameterIfPresent(MatInst, TEXT("SpecularColor"), FLinearColor(PMXMaterial.SpecularColor));
 	SetVectorParameterIfPresent(MatInst, TEXT("AmbientColor"), FLinearColor(PMXMaterial.AmbientColor));
@@ -3609,7 +3612,7 @@ UMaterialInterface* CreateMaterialFromMMDBase(UTexture2D* Texture2D, UTexture2D*
 }
 
 UMaterialInterface* CreateMaterialFromTexture(UTexture2D& Texture2D, const FPMXMaterial& PMXMaterial, const FString& MaterialName, const FString& OutPath) {
-	return CreateMaterialFromMMDBase(&Texture2D, nullptr, nullptr, PMXMaterial, MaterialName, OutPath);
+	return CreateMaterialFromMMDBase(&Texture2D, nullptr, nullptr, PMXMaterial, MaterialName, OutPath, TMMDMeshBuilder::IsUseStandardMaterials());
 }
 
 #pragma endregion
@@ -3721,7 +3724,7 @@ static int32 AddPMXWedge(FSkeletalMeshImportData& ImportData, const FPMXVertex& 
 // 单个 PMX 材质的贴图导入 + 材质实例创建（创建 UObject，必须游戏线程执行）
 static SkeletalMeshImportData::FMaterial ImportSingleMMDMaterialAsset(
 	const FPMXMaterial& Material, const PMXDatas& PMXInfo, const FString& PMXPath,
-	const FString& PMXModelName, const int32 MaterialIndex)
+	const FString& PMXModelName, const int32 MaterialIndex, bool bStandardMaterials)
 {
 	SkeletalMeshImportData::FMaterial MaterialData;
 
@@ -3760,12 +3763,12 @@ static SkeletalMeshImportData::FMaterial ImportSingleMMDMaterialAsset(
 			CleanMatCapName);
 	}
 
-	// ---- MMD toon 贴图（仅 MMDStandard 模式导入，默认链路保持只导 base+sphere）----
+	// 经典 MMD 材质还会读取 PMX 指定的 toon 贴图。
 	// 解析器语义（PMX 规范）：UseSharedToon==1 → 共享 toon（ToonNumber 0-9，0 对应 toon01.bmp，
 	// 取插件内置 ramp T_MMDToon01~10）；UseSharedToon==0 → 自定义 toon 贴图（ToonTextureIndex 查贴图表）。
 	// 取不到时由材质端程序 ramp 兜底。
 	UTexture2D* ToonTexture = nullptr;
-	if (TMMDMeshBuilder::bUseStandardMaterials)
+	if (bStandardMaterials)
 	{
 		if (Material.UseSharedToon == 1)
 		{
@@ -3796,13 +3799,14 @@ static SkeletalMeshImportData::FMaterial ImportSingleMMDMaterialAsset(
 		ToonTexture,
 		Material,
 		CleanMaterialName,
-		FString("/Game/MMDModels/") + PMXModelName + FString("/Materials"), &PMXInfo, MaterialIndex);
+		FString("/Game/MMDModels/") + PMXModelName + FString("/Materials"), bStandardMaterials, &PMXInfo, MaterialIndex);
 
 	return MaterialData;
 }
 
 // 材质/贴图资产批量导入（同步路径）：创建 UObject，必须游戏线程执行
 static void ImportMMDMaterialAssets(FSkeletalMeshImportData& PMXImportData, const PMXDatas& PMXInfo, const FString& PMXFilePath) {
+	const bool bStandardMaterials = TMMDMeshBuilder::IsUseStandardMaterials();
 	FString PMXPath = FPaths::GetPath(PMXFilePath);
 	FString PMXModelName = FPaths::GetBaseFilename(PMXFilePath);
 
@@ -3826,7 +3830,7 @@ static void ImportMMDMaterialAssets(FSkeletalMeshImportData& PMXImportData, cons
 			MaterialProgress.EnterProgressFrame(1, FText::FromString(FString::Printf(
 				TEXT("导入材质 %d/%d: %s"), MaterialIndex + 1, TotalMaterials,
 				*(Material.NameJP.IsEmpty() ? Material.NameEN : Material.NameJP))));
-			PMXImportData.Materials.Add(ImportSingleMMDMaterialAsset(Material, PMXInfo, PMXPath, PMXModelName, MaterialIndex));
+			PMXImportData.Materials.Add(ImportSingleMMDMaterialAsset(Material, PMXInfo, PMXPath, PMXModelName, MaterialIndex, bStandardMaterials));
 		}
 	}
 
@@ -4593,7 +4597,7 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 				return false;
 			}
 			ImportData->Materials.Add(ImportSingleMMDMaterialAsset(
-				PMXData->ModelMaterials[NextMaterialIndex], *PMXData, PMXPath, PMXModelName, NextMaterialIndex));
+				PMXData->ModelMaterials[NextMaterialIndex], *PMXData, PMXPath, PMXModelName, NextMaterialIndex, bStandardMaterials));
 			++NextMaterialIndex;
 		}
 
@@ -4914,6 +4918,8 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 	FString AssetName;
 	FString PMXPath;
 	FString PMXModelName;
+	// 分帧导入期间切换选项，只影响下一个模型。
+	const bool bStandardMaterials = TMMDMeshBuilder::IsUseStandardMaterials();
 	FMMDMeshImportFinished OnFinished;
 
 	std::atomic<bool> bCancelled{false};

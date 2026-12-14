@@ -1,4 +1,4 @@
-// -run=MMDImportPmx -Pmx=<绝对路径> [-Name=<资产名>] [-StandardMaterials] [-Force] [-Report=<JSON>]
+// -run=MMDImportPmx -Pmx=<绝对路径> [-Name=<资产名>] [-StandardMaterials | -LegacyMaterials] [-Force] [-Report=<JSON>]
 #include "MMDImportPmxCommandlet.h"
 
 #include "AssetCompilingManager.h"
@@ -109,6 +109,17 @@ int32 UMMDImportPmxCommandlet::Main(const FString& Params)
 		}
 	};
 
+	const bool bRequestStandard = FParse::Param(*Params, TEXT("StandardMaterials"));
+	const bool bRequestLegacy = FParse::Param(*Params, TEXT("LegacyMaterials"));
+	if (bRequestStandard && bRequestLegacy)
+	{
+		Errors.Add(TEXT("-StandardMaterials 和 -LegacyMaterials 不能同时使用。"));
+		return 1;
+	}
+	const bool bPreviousStandard = TMMDMeshBuilder::IsUseStandardMaterials();
+	const bool bStandardMaterials = bRequestStandard || (!bRequestLegacy && bPreviousStandard);
+	Report->SetStringField(TEXT("material_mode"), bStandardMaterials ? TEXT("standard") : TEXT("legacy"));
+
 	FString PmxInput;
 	if (!FParse::Value(*Params, TEXT("Pmx="), PmxInput) || PmxInput.IsEmpty())
 	{
@@ -165,8 +176,6 @@ int32 UMMDImportPmxCommandlet::Main(const FString& Params)
 		return 1;
 	}
 
-	const bool bPreviousStandard = TMMDMeshBuilder::IsUseStandardMaterials();
-	const bool bStandardMaterials = FParse::Param(*Params, TEXT("StandardMaterials")) || bPreviousStandard;
 	TMMDMeshBuilder::SetUseStandardMaterials(bStandardMaterials);
 	ON_SCOPE_EXIT { TMMDMeshBuilder::SetUseStandardMaterials(bPreviousStandard); };
 
@@ -224,7 +233,6 @@ int32 UMMDImportPmxCommandlet::Main(const FString& Params)
 	Report->SetNumberField(TEXT("morph_targets"), Mesh->GetMorphTargets().Num());
 	Report->SetNumberField(TEXT("asset_count"), AssetFiles.Num());
 	Report->SetArrayField(TEXT("asset_files"), AssetFiles);
-	Report->SetStringField(TEXT("material_mode"), bStandardMaterials ? TEXT("standard") : TEXT("default"));
 	Report->SetBoolField(TEXT("success"), true);
 
 	UE_LOG(LogTemp, Display, TEXT("[MMDImportPmx] Mesh=%s Vertices=%d Materials=%d Bones=%d Morphs=%d Assets=%d"),

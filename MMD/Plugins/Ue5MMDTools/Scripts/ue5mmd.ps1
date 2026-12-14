@@ -9,9 +9,9 @@ param(
 
 # Ue5MMDTools 命令行入口：把子命令转成 UnrealEditor-Cmd 的 Commandlet 调用。
 # 用法：
-#   .\ue5mmd.ps1 import-pmx -Pmx D:\model\a.pmx [-Name A] [-Package /Game/MMDModels] [-StandardMaterials] [-Force]
+#   .\ue5mmd.ps1 import-pmx -Pmx D:\model\a.pmx [-Name A] [-StandardMaterials | -LegacyMaterials] [-Force]
 #   .\ue5mmd.ps1 import-vmd -Vmd D:\motion.vmd -Mesh /Game/MMDModels/A/Model/A [-Pmx ...] [-Name Walk] [-Force]
-#   .\ue5mmd.ps1 render -ModelAsset /Game/... [-Motion D:\m.vmd] -Output D:\out\movie.mp4 [-Preset ...] [-Stage ...]
+#   .\ue5mmd.ps1 render -ModelAsset /Game/... -Motion D:\m.vmd -Output "$PWD\Saved\Movie01" [-Preset ...] [-Stage ...]
 #   .\ue5mmd.ps1 validate
 # 公共参数：-Project <xxx.uproject>  -Engine <引擎目录>  -Json  （打印 JSON 结果）
 $ErrorActionPreference = 'Stop'
@@ -41,7 +41,7 @@ $flags = $parsed.Flags
 
 # 每个子命令允许转发的参数（白名单，避免把宿主工程参数误传给 Commandlet）。
 $allowed = @{
-    'import-pmx' = @('Pmx', 'Name', 'Report', 'StandardMaterials', 'Force')
+    'import-pmx' = @('Pmx', 'Name', 'Report', 'StandardMaterials', 'LegacyMaterials', 'Force')
     'import-vmd' = @('Vmd', 'Mesh', 'Pmx', 'Name', 'Report', 'Force')
     'render'     = @('ModelDirectory', 'ModelAsset', 'Motion', 'AnimationAsset', 'Face', 'Camera', 'Output',
                      'Preset', 'Stage', 'CameraMode', 'CameraLocation', 'CameraRotation', 'CameraFOV',
@@ -64,6 +64,14 @@ foreach ($name in $options.Keys) {
 foreach ($name in $flags) {
     if ($name -in @('Json', 'Quiet')) { continue }
     if ($name -notin $allowed[$Command]) { throw "子命令 $Command 不接受开关 -$name" }
+}
+if ($Command -eq 'import-pmx') {
+    if ($options.ContainsKey('StandardMaterials') -or $options.ContainsKey('LegacyMaterials')) {
+        throw '-StandardMaterials 和 -LegacyMaterials 是开关，无需附加参数值。'
+    }
+    if ($flags -contains 'StandardMaterials' -and $flags -contains 'LegacyMaterials') {
+        throw '-StandardMaterials 和 -LegacyMaterials 不能同时使用。'
+    }
 }
 
 # 工程：显式 -Project，或在当前目录向上找一个 .uproject。
@@ -114,7 +122,15 @@ foreach ($name in $flags) {
     if ($name -in @('Json', 'Quiet')) { continue }
     $args += "-$name"
 }
-$args += @('-unattended', '-nosplash', '-nullrhi', '-nopause', '-NoCrashDialog', '-stdout', "-abslog=$logPath")
+$args += @('-unattended', '-nosplash', '-nopause', '-NoCrashDialog', '-stdout', "-abslog=$logPath")
+if ($Command -eq 'render') {
+    # 和后台出片脚本使用同一套离屏渲染参数。
+    $args += @('-AllowCommandletRendering', '-RenderOffscreen', '-d3d12', '-sm6', '-nosound',
+               '-UTF8Output', '-FullStdOutLogOutput', '-DisablePlugins=RenderDocPlugin', '-ddc=InstalledNoZenLocalFallback')
+}
+else {
+    $args += '-nullrhi'
+}
 
 if (-not $flags.Contains('Quiet')) {
     Write-Host "运行 $Command → $($commandlet[$Command])" -ForegroundColor Cyan

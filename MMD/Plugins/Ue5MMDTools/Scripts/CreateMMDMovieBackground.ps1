@@ -10,7 +10,7 @@ param(
     [string]$Audio,
     [string]$ProjectFile,
     [string]$FFmpeg,
-    [string]$Preset = 'InfinityNikki',
+    [string]$Preset = 'Original',
     # 默认白色影棚；更多展示：RoseStudio / SlateGallery / PearlAtrium / LilacStudio。
     # 也保留 SkyGlass / VioletStage / WarmAtelier 和已有完整舞台 ID。
     [string]$Stage = 'Studio',

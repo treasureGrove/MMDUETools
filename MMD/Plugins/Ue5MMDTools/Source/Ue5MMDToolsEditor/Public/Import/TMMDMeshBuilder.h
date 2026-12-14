@@ -96,8 +96,7 @@ private:
 class UE5MMDTOOLSEDITOR_API TMMDMeshBuilder
 {
 public:
-    // MMDStandard 材质导入开关：false（默认）走现有材质链；true 时导入 toon 贴图
-    // （共享 toon 用插件内置 ramp，自定义 toon 导入贴图文件）并挂 M_MMDStandard_* 父材质。
+    // 默认使用经典 MMDStandard 父材质和 PMX 指定的共享或自定义 toon。关闭后按部位选择旧父材质。
     static bool bUseStandardMaterials;
     static void SetUseStandardMaterials(bool bEnabled) { bUseStandardMaterials = bEnabled; }
     static bool IsUseStandardMaterials() { return bUseStandardMaterials; }

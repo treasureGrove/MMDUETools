@@ -1352,7 +1352,8 @@ void MMDImportSetting::Construct(const FArguments& InArgs)
 		SNew(SCheckBox)
 		.IsChecked_Lambda([]() { return TMMDMeshBuilder::IsUseStandardMaterials() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
 		.OnCheckStateChanged_Lambda([](ECheckBoxState State) { TMMDMeshBuilder::SetUseStandardMaterials(State == ECheckBoxState::Checked); })
-		[SNew(STextBlock).Text(LOCTEXT("ImportSetting_012", "导入时使用 MMD Standard 材质")).ColorAndOpacity(MMDPanelStyle::Text).AutoWrapText(true)]
+		.ToolTipText(LOCTEXT("ClassicMMDTip", "读取 PMX 的 Toon 和球面贴图。取消后，新导入的模型会按部位使用旧材质。"))
+		[SNew(STextBlock).Text(LOCTEXT("ClassicMMD", "导入时使用 MMD 经典材质")).ColorAndOpacity(MMDPanelStyle::Text).AutoWrapText(true)]
 	];
 	Advanced->AddSlot().AutoHeight().Padding(0, 6)
 	[

@@ -53,14 +53,14 @@ static TArray<FMaterialItem> RecommendedMaterials(IAssetRegistry& Registry)
 {
 	struct FPreset { const TCHAR* Name; FText Label; };
 	const FPreset Presets[] = {
-		{ TEXT("M_MMD_Base_Opaque"), LOCTEXT("Base", "基础") },
+		{ TEXT("M_MMDStandard_Opaque"), LOCTEXT("ClassicOpaque", "MMD 经典") },
+		{ TEXT("M_MMDStandard_Translucent"), LOCTEXT("ClassicTranslucent", "MMD 透明") },
 		{ TEXT("M_MMD_ReferenceToon"), LOCTEXT("Reference", "柔和卡通") },
 		{ TEXT("M_MMD_UniversalAnimeToon"), LOCTEXT("Anime", "通用动画") },
-		{ TEXT("M_MMDStandard_Opaque"), LOCTEXT("Standard", "标准") },
 		{ TEXT("M_MMD_Face"), LOCTEXT("Face", "脸部") },
 		{ TEXT("M_MMD_Eye"), LOCTEXT("Eye", "眼睛") },
-		{ TEXT("M_MMD_Base_Masked"), LOCTEXT("Masked", "遮罩") },
-		{ TEXT("M_MMD_Base_Transparent"), LOCTEXT("Transparent", "透明") }
+		{ TEXT("M_MMD_Base_Opaque"), LOCTEXT("Base", "基础") },
+		{ TEXT("M_MMD_Base_Masked"), LOCTEXT("Masked", "遮罩") }
 	};
 	TArray<FMaterialItem> Items;
 	for (const FPreset& Preset : Presets)
@@ -532,6 +532,9 @@ bool FMMDStudioMaterialLibraryTest::RunTest(const FString& Parameters)
 {
 	const auto Items = MMDStudioMaterials::RecommendedMaterials(IAssetRegistry::GetChecked());
 	TestEqual(TEXT("常用库可直接读取八个内置父材质"), Items.Num(), 8);
+	if (Items.Num() < 2) return false;
+	TestEqual(TEXT("首选经典 MMD"), Items[0]->Asset.AssetName, FName(TEXT("M_MMDStandard_Opaque")));
+	TestEqual(TEXT("透明版紧邻不透明版"), Items[1]->Asset.AssetName, FName(TEXT("M_MMDStandard_Translucent")));
 	TSet<FSoftObjectPath> Paths;
 	for (const auto& Item : Items)
 	{
