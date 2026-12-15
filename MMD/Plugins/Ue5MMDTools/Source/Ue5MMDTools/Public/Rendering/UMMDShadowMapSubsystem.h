@@ -45,7 +45,7 @@ public:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 
-	/** 游戏线程每帧调用（SetupView）：按主相机视锥提交四级方向光深度 pass。 */
+	/** 按主相机视锥计算四级方向光阴影，经典材质编辑器近景可省略无接收者的远级。 */
 	void UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView);
 
 	/** 判断给定世界本帧是否需要执行旧 Unlit 阴影深度 pass（纯原生 Substrate Toon 世界按需休眠）。 */
@@ -111,7 +111,7 @@ private:
 	void AutoSetupShadowMapRT();
 
 	/** 收集默认隐藏及显式排除的 primitive；MMDShadowInclude 只覆盖组件的默认隐藏。 */
-	void CollectHiddenMMDPrimitives(UWorld* World, TSet<FPrimitiveComponentId>& OutHidden);
+	void CollectHiddenMMDPrimitives(UWorld* World, TSet<FPrimitiveComponentId>& OutHidden, FBox& OutReceivers);
 
 	bool bEnabled = true;
 	bool bAutoSetupDone = false;

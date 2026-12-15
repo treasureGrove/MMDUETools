@@ -36,6 +36,9 @@ protected:
 	}
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+	friend class FMMDHeadMaterialFilterTest;
+#endif
 	struct FHeadFrameCache
 	{
 		TWeakObjectPtr<USkeletalMesh> Mesh;

@@ -282,12 +282,14 @@ public:
 	virtual void Tick(const FGeometry& Geometry, const double Time, const float Delta) override
 	{
 		SCompoundWidget::Tick(Geometry, Time, Delta);
-		RenderNextPortrait();
-		if (Time < NextRefresh) return;
-		NextRefresh = Time + .2;
-		RefreshSlots();
-		if (Private::LibraryFolders() != Packages || PackPath != Private::ActivePack()
-			|| (bWaitingForRegistry && !IAssetRegistry::GetChecked().IsLoadingAssets())) RefreshLibrary();
+		if (Time >= NextRefresh)
+		{
+			NextRefresh = Time + .2;
+			RefreshSlots();
+			if (Private::LibraryFolders() != Packages || PackPath != Private::ActivePack()
+				|| (bWaitingForRegistry && !IAssetRegistry::GetChecked().IsLoadingAssets())) RefreshLibrary();
+		}
+		if (FPlatformTime::Seconds() >= ResumePreviewAt) RenderNextPortrait();
 	}
 
 private:
@@ -385,6 +387,8 @@ private:
 
 	void RefreshLibrary()
 	{
+		SphereCache.Reset();
+		Frames.Reset();
 		const TArray<FString> NextPackages = Private::LibraryFolders();
 		const FString NextPack = Private::ActivePack();
 		if (NextPack != PackPath || NextPackages != Packages)
@@ -438,7 +442,6 @@ private:
 	void FilterTiles()
 	{
 		if (!Library || !Search) return;
-		Frames.Reset();
 		const FString Query = Search->GetText().ToString().TrimStartAndEnd();
 		VisibleItems.Reset();
 		for (const FMaterialItem& Item : LibraryItems)
@@ -459,6 +462,7 @@ private:
 
 	void ResetPortraits(bool bRefreshSpheres = false)
 	{
+		if (bRefreshSpheres) SphereCache.Reset();
 		Frames.Reset();
 		for (const auto& Weak : Swatches)
 			if (auto Tile = Weak.Pin()) Tile->Reset(bRefreshSpheres);
@@ -468,6 +472,14 @@ private:
 	{
 		Swatches.RemoveAll([](const auto& W) { return !W.IsValid(); });
 		if (Swatches.IsEmpty() || !GEditor || GEditor->PlayWorld || IsGarbageCollecting()) return;
+		UWorld* World = GEditor->GetEditorWorldContext().World();
+		if (!World) return;
+		if (PreviewWorld.Get() != World)
+		{
+			PreviewWorld = World;
+			ResetPortraits(true);
+			RefreshSlots();
+		}
 		auto* Component = Target.Get();
 		if (Component && (Component->GetSkeletalMeshAsset() != Mesh.Get() || !Mesh.IsValid() || Mesh->IsCompiling())) return;
 		// 仅绘制列表实际创建的行，每帧最多拍一张。编译中的材质让出后续帧。
@@ -475,12 +487,27 @@ private:
 		{
 			NextTile %= Swatches.Num();
 			const auto Tile = Swatches[NextTile++].Pin();
-			if (!Tile || !Tile->IsPending()) continue;
+			if (!Tile || !Tile->IsPending(HasSlot())) continue;
 			const auto& Asset = Tile->GetAsset();
 			const int32 Slot = HasSlot() ? Picked : INDEX_NONE;
+			if (!Tile->GetSphere())
+			{
+				if (const auto* Cached = SphereCache.Find(Asset.GetSoftObjectPath()))
+				{
+					Tile->ReuseSphere(Cached->Get());
+					if (Tile->GetSphere()) continue;
+				}
+			}
 			FJsonObject Request;
 			BuildRequest(Request, Slot, &Asset);
 			Tile->Render(Component, Slot, Frames, Request);
+			if (auto* Sphere = Tile->GetSphere())
+			{
+				// 分类、搜索会重建行。只复用当前关卡的球体，限制项目库缓存占用。
+				if (SphereCache.Num() >= 24 && !SphereCache.Contains(Asset.GetSoftObjectPath()))
+					SphereCache.CreateIterator().RemoveCurrent();
+				SphereCache.FindOrAdd(Asset.GetSoftObjectPath()).Reset(Sphere);
+			}
 			break;
 		}
 	}
@@ -582,9 +609,23 @@ private:
 
 	void SelectSlot(int32 Index)
 	{
+		const bool bChanged = Picked != Index;
+		const bool bBatch = SameRole->IsChecked();
 		Picked = Index;
 		if (Picked == INDEX_NONE) SameRole->SetIsChecked(ECheckBoxState::Unchecked);
-		ResetPortraits();
+		if (bChanged && bBatch) ResetPortraits();
+		else if (bChanged)
+		{
+			// 脸部对照会跨部位复用，保留同一帧的原图和姿势，其他部位用完释放。
+			if (!Frames.IsEmpty())
+			{
+				const int32 Face = FindFaceSlot(Target.Get());
+				for (auto It = Frames.CreateIterator(); It; ++It)
+					if (It.Key() != Face) It.RemoveCurrent();
+			}
+			for (const auto& Weak : Swatches)
+				if (auto Tile = Weak.Pin()) Tile->SelectPart(Index);
+		}
 		Status->SetText(FText::GetEmpty());
 		PartPicker->SetIsOpen(false);
 	}
@@ -609,7 +650,8 @@ private:
 		const int32 Count = Current ? Current->GetMaterials().Num() : 0;
 		auto* State = Component ? Component->GetAssetUserData<UMMDStageMaterialState>() : nullptr;
 		if (State && !State->bHasMaterialSnapshot) State = nullptr;
-		if (Target.Get() != Component || Mesh.Get() != Current || Labels.Num() != Count || Snapshot.Get() != State || Snapshot.IsStale())
+		const bool bTargetChanged = Target.Get() != Component || Mesh.Get() != Current || Labels.Num() != Count || Snapshot.Get() != State || Snapshot.IsStale();
+		if (bTargetChanged)
 		{
 			Snapshot = State;
 			Target = Component;
@@ -638,10 +680,15 @@ private:
 		for (int32 Index = 0; Index < Count; ++Index)
 		{
 			UMaterialInterface* Bound = Component->GetMaterial(Index);
-			bBindingsChanged |= Materials[Index].Get() != Bound;
+			bBindingsChanged |= Materials[Index].IsStale() || Materials[Index].Get() != Bound;
 			Materials[Index] = Bound;
 		}
-		if (bBindingsChanged) ResetPortraits();
+		if (bTargetChanged || bBindingsChanged)
+		{
+			ResetPortraits();
+			// 角色本身立即更新；连切材质时等最后一次改动停稳再拍近景。
+			ResumePreviewAt = bTargetChanged ? 0. : FPlatformTime::Seconds() + .18;
+		}
 		const auto* Picker = Component
 			? GLevelEditorModeTools().GetActiveModeTyped<FMMDMaterialPickerMode>(FMMDMaterialPickerMode::EM_MaterialPicker) : nullptr;
 		const int32 Index = Picker ? Picker->GetPickedSlot(Component) : INDEX_NONE;
@@ -663,6 +710,8 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> Target;
 	TWeakObjectPtr<UMMDStageMaterialState> Snapshot;
 	TArray<TWeakPtr<SMaterialPortrait>> Swatches;
+	TWeakObjectPtr<UWorld> PreviewWorld;
+	TMap<FSoftObjectPath, TStrongObjectPtr<UTextureRenderTarget2D>> SphereCache;
 	TMap<int32, FPortrait> Frames;
 	int32 NextTile = 0;
 	TWeakObjectPtr<USkeletalMesh> Mesh;
@@ -688,6 +737,7 @@ private:
 	TArray<FString> Packages;
 	int32 Picked = INDEX_NONE;
 	double NextRefresh = 0;
+	double ResumePreviewAt = 0;
 };
 
 TSharedRef<SWidget> MakePanel()

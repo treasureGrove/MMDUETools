@@ -10,7 +10,8 @@ void FMMDAnimeLightViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSce
 {
 	// SetupView 已有准确的主相机位置、旋转与投影矩阵，可直接按真实视锥构造 CSM。
 	// 只处理 ViewFamily 的第一个非 SceneCapture 视图，避免分屏/立体视图重复提交。
-	if (InView.bIsSceneCapture ||
+	// 编辑器拾取只输出对象 ID，无需更新兼容光照或提交阴影深度。
+	if (InViewFamily.EngineShowFlags.HitProxies || InView.bIsSceneCapture ||
 		(InViewFamily.Views.Num() > 0 && InViewFamily.Views[0] != &InView))
 	{
 		return;
@@ -35,7 +36,7 @@ void FMMDAnimeLightViewExtension::PreRenderViewFamily_RenderThread(
 	FRDGBuilder& GraphBuilder,
 	FSceneViewFamily& InViewFamily)
 {
-	if (InViewFamily.Views.Num() == 0 || InViewFamily.Views[0]->bIsSceneCapture)
+	if (InViewFamily.EngineShowFlags.HitProxies || InViewFamily.Views.Num() == 0 || InViewFamily.Views[0]->bIsSceneCapture)
 	{
 		return;
 	}

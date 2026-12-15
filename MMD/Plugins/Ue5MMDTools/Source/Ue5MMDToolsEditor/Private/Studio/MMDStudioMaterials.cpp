@@ -18,6 +18,7 @@
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameters.h"
+#include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -522,8 +523,10 @@ namespace Private
 			else Result.SetArrayField(TEXT("value"), ColorArray(Change.Tint));
 			return true;
 		}
+		const double Start = FPlatformTime::Seconds();
 		FReplacementPlan Plan;
 		if (!PrepareReplacements(Component, Slot, Args, Action == TEXT("material.reset"), false, Plan, Error)) return false;
+		const double Prepared = FPlatformTime::Seconds();
 		// 先校验整组，再创建唯一实例。撤销只回退角色绑定，保留用户可以继续编辑的资产。
 		TArray<FString> Created;
 		if (Plan.bCreate)
@@ -539,7 +542,14 @@ namespace Private
 				Created.Add(Change.Replacement->GetPathName());
 			}
 		}
+		const double Saved = FPlatformTime::Seconds();
 		BindChanges(Component, Plan.Changes);
+		const double Finished = FPlatformTime::Seconds();
+		if (Finished - Start >= .05 || FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPerf")))
+		{
+			UE_LOG(LogTemp, Display, TEXT("[MMDStudio.Material] %s slots=%d instances=%d prepare=%.2fms createSave=%.2fms bind=%.2fms"),
+				*Action, Plan.Changes.Num(), Created.Num(), (Prepared - Start) * 1000., (Saved - Prepared) * 1000., (Finished - Saved) * 1000.);
+		}
 		Result.SetArrayField(TEXT("created"), Strings(Created));
 		Result.SetNumberField(TEXT("changed"), Plan.Changes.Num());
 		Result.SetBoolField(TEXT("blend_changed"), Plan.bBlendChanged);

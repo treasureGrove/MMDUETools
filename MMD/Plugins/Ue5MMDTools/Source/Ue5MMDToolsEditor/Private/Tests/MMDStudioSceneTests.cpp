@@ -2,6 +2,9 @@
 #include "Studio/MMDStudioService.h"
 #include "Studio/MMDStudioMaterialPortrait.h"
 #include "CineCameraActor.h"
+#include "LevelEditorViewport.h"
+#include "Rendering/UMMDHeadBoneSubsystem.h"
+#include "Rendering/UMMDShadowMapSubsystem.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageMaterialState.h"
@@ -19,6 +22,7 @@
 #include "ImageUtils.h"
 #include "LevelSequence.h"
 #include "LevelSequenceEditorBlueprintLibrary.h"
+#include "Materials/MaterialInterface.h"
 #include "MovieScene.h"
 #include "MovieSceneTrack.h"
 #include "Misc/AutomationTest.h"
@@ -148,6 +152,75 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 	const auto Window = SNew(SWindow).Title(FText::FromString(TEXT("MMD Studio"))).AutoCenter(EAutoCenter::None)
 		.ScreenPosition(FVector2D(12,12)).ClientSize(FVector2D(420, 680)).MinHeight(680.f)[Panel];
 	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Window](){ FSlateApplication::Get().AddWindow(Window); }));
+	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPerf")))
+	{
+		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+		{
+			const auto Shot = FindStudioButton(Panel, TEXT("camera.frame.portrait"));
+			if (TestTrue(TEXT("半身取景"), Shot.IsValid())) Shot->SimulateClick();
+		}, .5f));
+		// 在真实视口预热后采样，头部更新在采样结束后单独计时。
+		struct FSample { int32 Frame = 0; double Last = 0; FRotator Rotation; TArray<double> Times; };
+		const auto Sample = MakeShared<FSample>();
+		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Sample]()
+		{
+			auto* Client = GCurrentLevelEditingViewportClient;
+			if (!Client || !Client->Viewport || !Client->IsPerspective()) { AddError(TEXT("无可用视口")); return true; }
+			const double Now = FPlatformTime::Seconds();
+			const int32 Frame = Sample->Frame++;
+			if (Frame == 0) Sample->Rotation = Client->GetViewRotation();
+			if (Frame >= 60) Sample->Times.Add((Now - Sample->Last) * 1000.0);
+			Sample->Last = Now;
+			FRotator View = Sample->Rotation;
+			View.Yaw += 6.0 * FMath::Sin(Frame * UE_DOUBLE_PI / 60.0);
+			Client->SetViewRotation(View);
+			Client->Invalidate(false, false);
+			if (Frame < 239) return false;
+			Client->SetViewRotation(Sample->Rotation);
+			Sample->Times.Sort();
+			if (const auto* Shadows = UMMDShadowMapSubsystem::Get()) AddInfo(FString::Printf(TEXT("[MMDPerf] cascades=%d"), Shadows->GetLastFrameActiveCascadePasses()));
+			AddInfo(FString::Printf(TEXT("[MMDPerf] viewport=%s median=%.3f ms p95=%.3f ms"), *Client->Viewport->GetSizeXY().ToString(), Sample->Times[89], Sample->Times[170]));
+			AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+			auto* Mesh = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+			if (!TestNotNull(TEXT("测速角色"), Mesh)) return true;
+			const double Begin = FPlatformTime::Seconds();
+			for (int32 Index = 0; Index < 200; ++Index) UMMDHeadBoneSubsystem::UpdateComponentHeadFrame(Mesh);
+			AddInfo(FString::Printf(TEXT("[MMDPerf] head=%.4f ms/update"), 5.0 * (FPlatformTime::Seconds() - Begin)));
+			FJsonObject Args, Result;
+			FString Error;
+			if (MMDStudio::Execute(TEXT("viewport.capture"), Args, Result, Error)) AddInfo(TEXT("[MMDPerf] ") + Result.GetStringField(TEXT("image")));
+			else AddError(Error);
+			return true;
+		}, [this](){ AddError(TEXT("视口采样超时")); return true; }, 90.f));
+		if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCascadeTest")))
+		{
+			const auto Near = MakeShared<FVector>(FVector::ZeroVector);
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Near]()
+			{
+				auto* Client = GCurrentLevelEditingViewportClient;
+				auto* Shadows = UMMDShadowMapSubsystem::Get();
+				if (!Client || !TestNotNull(TEXT("阴影子系统"), Shadows)) return;
+				TestEqual(TEXT("经典角色近景只需第一级"), Shadows->GetLastFrameActiveCascadePasses(), 1);
+				*Near = Client->GetViewLocation();
+				Client->SetViewLocation(*Near - Client->GetViewRotation().Vector() * 3000.);
+				Client->Invalidate(false, false);
+			}, .2f));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Near]()
+			{
+				auto* Client = GCurrentLevelEditingViewportClient;
+				auto* Shadows = UMMDShadowMapSubsystem::Get();
+				if (!Client || !Shadows) return;
+				TestEqual(TEXT("拉远镜头后恢复四级"), Shadows->GetLastFrameActiveCascadePasses(), 4);
+				Client->SetViewLocation(*Near);
+				Client->Invalidate(false, false);
+			}, .3f));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this]()
+			{
+				if (const auto* Shadows = UMMDShadowMapSubsystem::Get())
+					TestEqual(TEXT("切回近景立即重新裁剪"), Shadows->GetLastFrameActiveCascadePasses(), 1);
+			}, .3f));
+		}
+	}
 	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 	{
 		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
@@ -183,16 +256,16 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 		FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, Data);
 		TestTrue(TEXT("保存实拍"), FFileHelper::SaveArrayToFile(Data, *(Dir / Name)));
 	};
-	const auto WaitForPhotos = [this, Panel, bSphereTest](bool bSelected, bool bToon = false)
+	const auto WaitForPhotos = [this, Panel, bSphereTest](bool bHovered, bool bToon = false)
 	{
-		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Panel, bSphereTest, bSelected, bToon]()
+		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Panel, bSphereTest, bHovered, bToon]()
 		{
 			if (HasAnyErrors()) return true;
 			FStudioPortraits Tiles;
 			Tiles.Find(Panel);
 			const int32 Expected = bToon ? 2 : 8;
 			if (Tiles.Count != Expected || Tiles.Photos.Num() != Expected) return false;
-			const int32 ExpectedComparisons = bSelected ? Expected : (bSphereTest ? 0 : 1);
+			const int32 ExpectedComparisons = bSphereTest || bToon ? 0 : (bHovered ? 2 : 1);
 			if (Tiles.Comparisons.Num() < ExpectedComparisons) return false;
 			TestEqual(TEXT("悬停角色对照数量"), Tiles.Comparisons.Num(), ExpectedComparisons);
 			TestEqual(TEXT("材质球实拍数量"), Tiles.Spheres.Num(), bSphereTest || bToon ? Expected : Expected - 1);
@@ -261,14 +334,31 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				if (!TestTrue(TEXT("可以选取第一个材质槽"), Slot.IsValid())) return;
 				Slot->SimulateClick();
 			}, .2f));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Capture]()
+			{
+				Capture(Panel, TEXT("selected.png"));
+				FStudioPortraits Tiles;
+				Tiles.Find(Panel);
+				TestEqual(TEXT("选槽不批量拍摄对照"), Tiles.Comparisons.Num(), 1);
+				if (!TestTrue(TEXT("可触发材质提示框"), Tiles.Base.IsValid())) return;
+				Tiles.Base->OnOpening();
+				Tiles.Base->OnClosed();
+			}, .3f));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			{
+				FStudioPortraits Tiles;
+				Tiles.Find(Panel);
+				TestEqual(TEXT("划过后取消未渲染的对照"), Tiles.Comparisons.Num(), 1);
+				if (Tiles.Base) Tiles.Base->OnOpening();
+			}, .2f));
 			WaitForPhotos(true);
-			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Panel, Capture]() { Capture(Panel, TEXT("selected.png")); }, .3f));
 			const auto Compare = SNew(SWindow).SizingRule(ESizingRule::Autosized).CreateTitleBar(false);
 			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, Compare]()
 			{
 				FStudioPortraits Tiles;
 				Tiles.Find(Panel);
-				if (!TestTrue(TEXT("选槽后基础不透明材质有放大对照"), Tiles.Base.IsValid())) return;
+				if (!TestTrue(TEXT("悬停后基础不透明材质有放大对照"), Tiles.Base.IsValid() && Tiles.Comparisons.Contains(TEXT("M_MMD_Base_Opaque")))) return;
+				Tiles.Base->OnClosed();
 				Compare->SetContent(Tiles.Base->AsWidget());
 				FSlateApplication::Get().AddWindow(Compare);
 			}));
@@ -278,6 +368,44 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				Capture(Compare->GetContent(), TEXT("compare.png"));
 				Compare->RequestDestroyWindow();
 			}, .3f));
+			// 仅显式指定的离屏测试会在项目中保存独立实例。撤销后验证原绑定。
+			if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioSaveTest")))
+			{
+				for (const FString Mode : {FString(TEXT("direct")), FString(TEXT("parent"))})
+				{
+					const auto Original = MakeShared<TWeakObjectPtr<UMaterialInterface>>();
+					ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Mode, Original]()
+					{
+						AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+						auto* Component = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+						if (!TestNotNull(TEXT("换材质角色"), Component)) return;
+						FJsonObject Args, Result;
+						Args.SetNumberField(TEXT("slot"), 0);
+						Args.SetStringField(TEXT("mode"), Mode);
+						Args.SetStringField(TEXT("material"), TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMD_Base_Opaque.M_MMD_Base_Opaque"));
+						FString Error;
+						auto* Before = Component->GetMaterial(0);
+						const double Begin = FPlatformTime::Seconds();
+						if (!MMDStudio::Execute(TEXT("material.apply"), Args, Result, Error)) { AddError(Error); return; }
+						const double Ms = (FPlatformTime::Seconds() - Begin) * 1000.;
+						auto* Bound = Component->GetMaterial(0);
+						*Original = Before;
+						TestTrue(TEXT("替换已生效"), Bound && Bound != Before);
+						AddInfo(FString::Printf(TEXT("[MMDPerf] material.apply %s %.3f ms %s"), *Mode, Ms, *GetPathNameSafe(Bound)));
+						TestEqual(TEXT("仅保留贴图模式创建实例"), Result.GetArrayField(TEXT("created")).Num(), Mode == TEXT("parent") ? 1 : 0);
+					}, .45f));
+					ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Original]()
+					{
+						if (!Original->IsValid()) return;
+						AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+						auto* Component = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+						if (!TestNotNull(TEXT("撤销前角色仍选中"), Component)) return;
+						TestTrue(TEXT("换材质后保持新绑定"), Component->GetMaterial(0) != Original->Get());
+						GEditor->UndoTransaction();
+						TestTrue(TEXT("撤销恢复槽位"), Component->GetMaterial(0) == Original->Get());
+					}, .55f));
+				}
+			}
 			for (const bool bToon : {true, false})
 			{
 				ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel, bToon]()
@@ -286,7 +414,7 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 					const auto Filter = FindStudioButton(Panel, Tag);
 					if (TestTrue(Tag.ToString(), Filter && Filter->IsEnabled() && Filter->GetVisibility().IsVisible())) Filter->SimulateClick();
 				}, .2f));
-				WaitForPhotos(true, bToon);
+				WaitForPhotos(false, bToon);
 				if (bToon)
 				{
 					ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Panel, Capture]() { Capture(Panel, TEXT("toon.png")); }, .3f));
@@ -308,6 +436,8 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 				auto* Component = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
 				auto* State = Component ? Component->GetAssetUserData<UMMDStageMaterialState>() : nullptr;
 				if (!TestTrue(TEXT("有快照时提供恢复按钮"), State && State->bHasMaterialSnapshot && Restore && Restore->GetVisibility().IsVisible())) return;
+				if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCascadeTest")))
+					TestEqual(TEXT("兼容风格保留完整四级"), UMMDShadowMapSubsystem::Get()->GetLastFrameActiveCascadePasses(), 4);
 				const auto Original = State->SourceOverrides;
 				Restore->SimulateClick();
 				TestTrue(TEXT("恢复预设前的全部材质覆盖"), Component->OverrideMaterials == Original && !Component->GetAssetUserData<UMMDStageMaterialState>());

@@ -8,6 +8,13 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "EditorViewportClient.h"
 #include "EngineUtils.h"
+#include "Engine/SkeletalMesh.h"
+#include "Rendering/SkinWeightVertexBuffer.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Editor.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#endif
 #include "HitProxies.h"
 #include "EditorModeManager.h"
 #include "Engine/Selection.h"
@@ -101,116 +108,91 @@ static UMaterial* GetInvisibleTranslucentMaterial()
 
 // ---------------- overlay ----------------
 
+bool FMMDMaterialPickerMode::HasOverlayFor(const USkeletalMeshComponent* Component) const
+{
+	return IsValid(Component) && Component == SourceMesh.Get() && Component->IsRegistered()
+		&& IsValid(OverlayMesh.Get()) && OverlayMesh->IsRegistered()
+		&& OverlayMesh->GetAttachParent() == Component && OverlayMesh->GetBaseComponent() == Component->GetBaseComponent()
+		&& OverlayMesh->GetSkinnedAsset() == Component->GetSkeletalMeshAsset();
+}
+
 void FMMDMaterialPickerMode::ApplyHighlight(USkeletalMeshComponent* SkelMesh, int32 MaterialSlot)
 {
-	if (!OverlayMesh)
+	if (!HasOverlayFor(SkelMesh))
 	{
-		AActor* ActorOwner = SkelMesh->GetOwner();
-		OverlayMesh = NewObject<UPoseableMeshComponent>(ActorOwner, NAME_None, RF_Transient);
+		ClearOverlay();
+		SourceMesh = SkelMesh;
+		OverlayMesh = NewObject<UPoseableMeshComponent>(SkelMesh->GetOwner(), NAME_None, RF_Transient);
 		OverlayMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		OverlayMesh->SetCastShadow(false);
-		OverlayMesh->SetHiddenInGame(true);     // 编辑器可见，运行时不可见
-		OverlayMesh->bSelectable = false;       // 不可点选，避免挡住后续点击
-		OverlayMesh->SetVisibility(true);
-		OverlayMesh->bRenderCustomDepth = false; // 不污染 Custom Stencil，原生描边走 EditorPrimitivesStencil
-		if (USceneComponent* Root = ActorOwner->GetRootComponent())
+		OverlayMesh->SetHiddenInGame(true);
+		OverlayMesh->bSelectable = false;
+		OverlayMesh->bRenderCustomDepth = false;
+
+		// UE 在姿势提交时更新跟随组件，静止和多视口下都无需复制骨骼或手动写变换。
+		OverlayMesh->SetupAttachment(SkelMesh);
+		OverlayMesh->SetLeaderPoseComponent(SkelMesh);
+		OverlayMesh->SetSkinnedAssetAndUpdate(SkelMesh->GetSkeletalMeshAsset(), true);
+		// 仅覆盖临时组件的选区，换槽重建代理后仍能沿用。
+		OverlayMesh->SelectionOverrideDelegate.BindLambda([](const UPrimitiveComponent*) { return true; });
+		const int32 NumSlots = SkelMesh->GetNumMaterials();
+		for (int32 Slot = 0; Slot < NumSlots; ++Slot)
 		{
-			OverlayMesh->SetupAttachment(Root);
+			OverlayMesh->SetMaterial(Slot, Slot == MaterialSlot ? GetInvisibleTranslucentMaterial() : GetClipMaterial());
 		}
 		OverlayMesh->RegisterComponent();
-
-		// 首次创建 overlay 时把描边色改成亮品红（每帧 FSceneView 从 GEngine 读，下帧生效）
-		if (GEngine && !bColorOverridden)
+		if (GEngine)
 		{
 			SavedOutlineColor = GEngine->GetSelectionOutlineColor();
-			// 亮品红色：饱和度高、辨识度强，区别于编辑器默认黄
 			GEngine->SetSelectionOutlineColor(FLinearColor(1.0f, 0.12f, 1.0f, 1.0f));
 			bColorOverridden = true;
 		}
 	}
-
-	if (USkeletalMesh* Src = SkelMesh->GetSkeletalMeshAsset())
+	else if (PickedMaterialSlot != MaterialSlot)
 	{
-		OverlayMesh->SetSkinnedAssetAndUpdate(Src, true);
-
-		// 非选中 section 全裁剪（不进 EditorSelection pass），选中 section 用透明材质渲染几何
-		const int32 Num = SkelMesh->GetNumMaterials();
-		for (int32 i = 0; i < Num; i++)
-		{
-			OverlayMesh->SetMaterial(i, GetClipMaterial());
-		}
+		OverlayMesh->SetMaterial(PickedMaterialSlot, GetClipMaterial());
 		OverlayMesh->SetMaterial(MaterialSlot, GetInvisibleTranslucentMaterial());
-		OverlayMesh->SetVisibility(true);
 	}
-
 	PickedMaterialSlot = MaterialSlot;
-	SourceMesh = SkelMesh; // 记住源网格，每帧同步姿势 + 抑制源网格描边
-	RefreshSelection();    // 立刻刷一次 selection（Tick 也会每帧重刷）
+	SuppressSourceOutline();
 }
 
-void FMMDMaterialPickerMode::RefreshSelection()
+void FMMDMaterialPickerMode::SuppressSourceOutline()
 {
-	if (!OverlayMesh)
+	// 编辑器会重新推送角色选区，保留一次抑制，不从游戏线程读取代理的渲染线程状态。
+	if (LastSelectionFrame != GFrameCounter && SourceMesh->SceneProxy)
 	{
-		return;
-	}
-
-	// overlay 标记为 individually selected → 引擎分配描边 stencil color 0（蓝），画原生描边
-	if (FPrimitiveSceneProxy* OverlayProxy = OverlayMesh->SceneProxy)
-	{
-		OverlayProxy->SetSelection_GameThread(false, true);
-	}
-
-	// 源 mesh 抑制描边（仅渲染 proxy 状态，不影响 actor 逻辑选中）
-	if (SourceMesh)
-	{
-		if (FPrimitiveSceneProxy* SrcProxy = SourceMesh->SceneProxy)
-		{
-			SrcProxy->SetSelection_GameThread(false, false);
-		}
+		SourceMesh->SceneProxy->SetSelection_GameThread(false, false);
+		LastSelectionFrame = GFrameCounter;
 	}
 }
 
 void FMMDMaterialPickerMode::ClearOverlay()
 {
-	// 退出前把源 mesh 的 selection 恢复成 actor 实际选中状态（actor 仍被选中 → 描边回归原生）
-	if (SourceMesh && SourceMesh->SceneProxy)
-	{
-		SourceMesh->PushSelectionToProxy();
-	}
-
-	if (OverlayMesh)
-	{
-		OverlayMesh->DestroyComponent();
-		OverlayMesh = nullptr;
-	}
-
-	// 恢复原描边色
-	if (GEngine && bColorOverridden)
-	{
-		GEngine->SetSelectionOutlineColor(SavedOutlineColor);
-		bColorOverridden = false;
-	}
-
-	PickedMaterialSlot = -1;
-	bStudioPick = false;
-	LastPrimarySlot = -1;
-	LastHitSlots.Reset();
-	CycleIndex = 0;
+	if (IsValid(SourceMesh.Get())) SourceMesh->PushSelectionToProxy();
+	if (IsValid(OverlayMesh.Get())) OverlayMesh->DestroyComponent();
+	OverlayMesh = nullptr;
 	SourceMesh = nullptr;
+	if (GEngine && bColorOverridden) GEngine->SetSelectionOutlineColor(SavedOutlineColor);
+	bColorOverridden = false;
+	PickedMaterialSlot = INDEX_NONE;
+	bStudioPick = false;
+	LastSelectionFrame = MAX_uint64;
 }
 
 void FMMDMaterialPickerMode::Tick(FEditorViewportClient* ViewportClient, float DeltaTime)
 {
-	if (bStudioPick && MMDStudio::VisiblePage() != MMDStudio::EPage::Materials) ClearOverlay();
-	if (OverlayMesh && SourceMesh)
+	if (PickedMaterialSlot != INDEX_NONE)
 	{
-		// 每帧同步 overlay 姿势和变换，跟随源网格动画
-		OverlayMesh->CopyPoseFromSkeletalComponent(SourceMesh);
-		OverlayMesh->SetWorldTransform(SourceMesh->GetComponentTransform());
-
-		// 引擎 selection reconciler 可能每帧把代理状态复位，所以每帧重刷
-		RefreshSelection();
+		if (!HasOverlayFor(SourceMesh.Get()) || !IsValid(SourceMesh->GetOwner()) || !SourceMesh->GetOwner()->IsSelected()
+			|| (bStudioPick && MMDStudio::VisiblePage() != MMDStudio::EPage::Materials))
+		{
+			ClearOverlay();
+		}
+		else
+		{
+			SuppressSourceOutline();
+		}
 	}
 	FEdMode::Tick(ViewportClient, DeltaTime);
 }
@@ -230,7 +212,7 @@ void FMMDMaterialPickerMode::AddReferencedObjects(FReferenceCollector& Collector
 
 int32 FMMDMaterialPickerMode::GetPickedSlot(const USkeletalMeshComponent* Component) const
 {
-	return Component && Component == SourceMesh.Get() ? PickedMaterialSlot : INDEX_NONE;
+	return HasOverlayFor(Component) ? PickedMaterialSlot : INDEX_NONE;
 }
 
 void FMMDMaterialPickerMode::Render(const FSceneView* View, FViewport* Viewport, FPrimitiveDrawInterface* PDI)
@@ -238,6 +220,103 @@ void FMMDMaterialPickerMode::Render(const FSceneView* View, FViewport* Viewport,
 	FEdMode::Render(View, Viewport, PDI);
 	const auto Page = MMDStudio::VisiblePage();
 	if (Page == MMDStudio::EPage::Physics || Page == MMDStudio::EPage::Hidden) MMDStudioPhysics::Draw(PDI);
+}
+
+namespace MMDMaterialPicker
+{
+struct FSlotHit
+{
+	int32 Slot;
+	double DistanceSq;
+};
+
+static void OrderedSlots(TArray<FSlotHit>& Hits, TArray<int32>& OutSlots)
+{
+	Hits.StableSort([](const FSlotHit& A, const FSlotHit& B) { return A.DistanceSq < B.DistanceSq; });
+	for (const FSlotHit& Hit : Hits) OutSlots.AddUnique(Hit.Slot);
+}
+
+static int32 NextSlot(const TArray<int32>& Slots, int32 PreviousSlot, int32 FallbackSlot)
+{
+	if (Slots.IsEmpty()) return FallbackSlot;
+	// 鼠标轻微移动时，只要上次选中的槽仍命中，就从它继续循环。
+	return Slots[(Slots.IndexOfByKey(PreviousSlot) + 1) % Slots.Num()];
+}
+
+static const FSkeletalMeshLODRenderData* SkinLOD0(USkeletalMeshComponent* Component, TArray<FVector3f>& OutPositions)
+{
+	USkeletalMesh* Mesh = Component->GetSkeletalMeshAsset();
+	if (!IsValid(Mesh) || Mesh->IsCompiling() || Component->GetBaseComponent() != Component) return nullptr;
+	const FSkeletalMeshRenderData* Data = Mesh->GetResourceForRendering();
+	if (!Data || Data->LODRenderData.Num() == 0) return nullptr;
+	const FSkeletalMeshLODRenderData& LOD = Data->LODRenderData[0];
+	const auto& Positions = LOD.StaticVertexBuffers.PositionVertexBuffer;
+	const uint32 VertexCount = Positions.GetNumVertices();
+	const FSkinWeightVertexBuffer* Weights = Component->GetSkinWeightBuffer(0);
+	if (!VertexCount || !Positions.GetAllowCPUAccess() || !Positions.GetVertexData()
+		|| !Weights || !Weights->GetNeedsCPUAccess() || Weights->GetNumVertices() != VertexCount
+		|| !Weights->GetDataVertexBuffer()->GetWeightData()
+		|| (Weights->GetVariableBonesPerVertex() && !Weights->GetLookupVertexBuffer()->GetLookupData())
+		|| !LOD.MultiSizeIndexContainer.IsIndexBufferValid()) return nullptr;
+	const auto* Indices = LOD.MultiSizeIndexContainer.GetIndexBuffer();
+	if (!Indices->GetNeedsCPUAccess() || Indices->Num() <= 0
+		|| Indices->GetResourceDataSize() < int64(Indices->Num()) * LOD.MultiSizeIndexContainer.GetDataTypeSize()) return nullptr;
+
+	// 撤销、重新导入或 LOD 流送期间，数据未就绪时交给视口的 HitProxy。
+	const int32 NumBones = Mesh->GetRefBasesInvMatrix().Num();
+	if (NumBones == 0 || Component->GetComponentSpaceTransforms().Num() < NumBones) return nullptr;
+	for (const FSkelMeshRenderSection& Section : LOD.RenderSections)
+	{
+		if (uint64(Section.BaseVertexIndex) + Section.NumVertices > VertexCount
+			|| int64(Section.BaseIndex) + int64(Section.NumTriangles) * 3 > Indices->Num()) return nullptr;
+	}
+
+	// 引擎按 section 连续写入全局顶点数组，骨骼矩阵只算一遍。
+	TArray<FMatrix44f> Matrices;
+	Component->CacheRefToLocalMatrices(Matrices);
+	USkinnedMeshComponent::ComputeSkinnedPositions(Component, OutPositions, Matrices, LOD, *Weights);
+	return uint32(OutPositions.Num()) == VertexCount ? &LOD : nullptr;
+}
+
+static void TraceSlots(USkeletalMeshComponent* Component, const FVector& Origin, const FVector& Direction, TArray<int32>& OutSlots)
+{
+	const FTransform& Transform = Component->GetComponentTransform();
+	if (Transform.GetScale3D().GetAbsMin() <= UE_SMALL_NUMBER) return;
+	TArray<FVector3f> Positions;
+	const FSkeletalMeshLODRenderData* LOD = SkinLOD0(Component, Positions);
+	if (!LOD) return;
+
+	// 同一射线上远近顺序不受非均匀缩放影响，只需把射线转换一次。
+	const FVector Start = Transform.InverseTransformPosition(Origin);
+	const FVector Delta = Transform.InverseTransformVector(Direction * 100000.0);
+	const FVector End = Start + Delta;
+	const auto* Indices = LOD->MultiSizeIndexContainer.GetIndexBuffer();
+	TArray<FSlotHit> Hits;
+	const int32 NumSlots = Component->GetNumMaterials();
+	for (const FSkelMeshRenderSection& Section : LOD->RenderSections)
+	{
+		if (!Section.NumTriangles || !Section.NumVertices || Section.MaterialIndex >= NumSlots) continue;
+		const uint32 Base = Section.BaseVertexIndex;
+		const FBox Bounds(FBox3f(Positions.GetData() + Base, Section.NumVertices));
+		if (!FMath::LineBoxIntersection(Bounds, Start, End, Delta)) continue;
+
+		double ClosestSq = TNumericLimits<double>::Max();
+		const uint32 EndIndex = Section.BaseIndex + Section.NumTriangles * 3;
+		for (uint32 I = Section.BaseIndex; I < EndIndex; I += 3)
+		{
+			// 索引已经是 LOD 全局索引，不能再加 BaseVertexIndex。
+			const uint32 A = Indices->Get(I), B = Indices->Get(I + 1), C = Indices->Get(I + 2);
+			if (A - Base >= Section.NumVertices || B - Base >= Section.NumVertices || C - Base >= Section.NumVertices) continue;
+			FVector Point, Normal;
+			if (FMath::SegmentTriangleIntersection(Start, End, FVector(Positions[A]), FVector(Positions[B]), FVector(Positions[C]), Point, Normal))
+			{
+				ClosestSq = FMath::Min(ClosestSq, FVector::DistSquared(Point, Start));
+			}
+		}
+		if (ClosestSq < TNumericLimits<double>::Max()) Hits.Add({Section.MaterialIndex, ClosestSq});
+	}
+	OrderedSlots(Hits, OutSlots);
+}
 }
 
 bool FMMDMaterialPickerMode::HandleClick(FEditorViewportClient* InViewportClient, HHitProxy* HitProxy, const FViewportClick& Click)
@@ -261,159 +340,32 @@ bool FMMDMaterialPickerMode::HandleClick(FEditorViewportClient* InViewportClient
 	{
 		SkelMesh = SourceMesh;
 	}
-	if (!SkelMesh || !SkelMesh->GetOwner() || !SkelMesh->GetOwner()->IsA<AMMDActor>() || !SkelMesh->GetOwner()->IsSelected())
-	{
-		ClearOverlay(); // 没点中角色 → 还原
-		return false;
-	}
-
-	// ---- 权威拾取：CPU 蒙皮射线对全部 section 求命中，按距离排序 ----
-	// 渲染 hit proxy 对半透明 section（如眼睛）不保证产生命中，
-	// CPU 射线遍历全部三角形更可靠，可见的眼睛必然命中。
-	TArray<int32> HitSlots;
-
-	USkeletalMesh* Mesh = SkelMesh->GetSkeletalMeshAsset();
-	if (Mesh)
-	{
-		const FVector Start = Click.GetOrigin();
-		const FVector End = Start + Click.GetDirection() * 100000.0f;
-		// 强制 LOD=0：最高精度，避免低 LOD 把眼睛等小 section 合并掉导致选不中
-		FSkeletalMeshRenderData* RD = Mesh->GetResourceForRendering();
-		if (RD && RD->LODRenderData.Num() > 0)
-		{
-			FSkeletalMeshLODRenderData& LODData = RD->LODRenderData[0];
-			FRawStaticIndexBuffer16or32Interface* IndexBuffer = LODData.MultiSizeIndexContainer.GetIndexBuffer();
-			FSkinWeightVertexBuffer& SkinBuffer = LODData.SkinWeightVertexBuffer;
-			const FTransform CompToWorld = SkelMesh->GetComponentTransform();
-			TMap<uint32, FVector> PosCache;
-			TArray<TTuple<int32, float>> HitDists; // <section index, 最近命中距离平方>
-			const FVector StartToEnd = End - Start;
-
-			for (int32 si = 0; si < LODData.RenderSections.Num(); si++)
-			{
-				const FSkelMeshRenderSection& Sec = LODData.RenderSections[si];
-				if (Sec.NumTriangles == 0)
-				{
-					continue;
-				}
-
-				// ---- 第一遍：遍历顶点构建该 section 的世界 AABB，并做射线-AABB 预筛选 ----
-				// 没命中 AABB 直接跳过，省掉海量三角形相交测试；命中 AABB 再做精确三角形测试
-				FBox SectionBox(EForceInit::ForceInit);
-				bool bFirst = true;
-				for (uint32 vIdx = 0; vIdx < Sec.NumVertices; vIdx++)
-				{
-					const uint32 GVI = Sec.BaseVertexIndex + vIdx;
-					FVector W;
-					if (const FVector* C = PosCache.Find(GVI))
-					{
-						W = *C;
-					}
-					else
-					{
-						const FVector3f CompPos = USkinnedMeshComponent::GetSkinnedVertexPosition(SkelMesh, (int32)GVI, LODData, SkinBuffer);
-						W = CompToWorld.TransformPosition(FVector(CompPos));
-						PosCache.Add(GVI, W);
-					}
-					if (bFirst) { SectionBox = FBox(W, W); bFirst = false; }
-					else { SectionBox += W; }
-				}
-				if (bFirst)
-				{
-					continue;
-				}
-				if (!FMath::LineBoxIntersection(SectionBox, Start, End, StartToEnd))
-				{
-					continue;
-				}
-
-				// ---- 第二遍：精确三角形相交测试 ----
-				// 注意：骨骼网格 IndexBuffer 的值已是 LOD 全局顶点索引（在 [BaseVertexIndex, BaseVertexIndex+NumVertices) 范围），
-				// 不需要再加 BaseVertexIndex（旧代码这里加错了导致拾取位置错误 + 越界崩溃）
-				float MinDistSq = FLT_MAX;
-				for (uint32 t = 0; t < Sec.NumTriangles; t++)
-				{
-					const uint32 IdxBase = Sec.BaseIndex + t * 3;
-					FVector P[3];
-					for (int32 v = 0; v < 3; v++)
-					{
-						const uint32 GVI = IndexBuffer->Get(IdxBase + v);
-						// 防御性访问：理论必在缓存里，万一不在就用正确 GVI 现算并缓存
-						if (const FVector* C = PosCache.Find(GVI))
-						{
-							P[v] = *C;
-						}
-						else
-						{
-							const FVector3f CompPos = USkinnedMeshComponent::GetSkinnedVertexPosition(SkelMesh, (int32)GVI, LODData, SkinBuffer);
-							const FVector W = CompToWorld.TransformPosition(FVector(CompPos));
-							PosCache.Add(GVI, W);
-							P[v] = W;
-						}
-					}
-					FVector HitPt, TriangleNormal;
-					if (FMath::SegmentTriangleIntersection(Start, End, P[0], P[1], P[2], HitPt, TriangleNormal))
-					{
-						MinDistSq = FMath::Min(MinDistSq, FVector::DistSquared(HitPt, Start));
-					}
-				}
-				if (MinDistSq < FLT_MAX)
-				{
-					HitDists.Add(MakeTuple(si, MinDistSq));
-				}
-			}
-
-			HitDists.Sort([](const TTuple<int32, float>& A, const TTuple<int32, float>& B)
-			{
-				return A.Get<1>() < B.Get<1>();
-			});
-			for (const auto& HD : HitDists)
-			{
-				const int32 Slot = LODData.RenderSections[HD.Get<0>()].MaterialIndex;
-				if (!HitSlots.Contains(Slot))
-				{
-					HitSlots.Add(Slot);
-				}
-			}
-		}
-	}
-
-	// 兜底：CPU 射线一条都没命中时，退回渲染 hit proxy 的材质槽
-	if (HitSlots.Num() == 0 && ActorProxy)
-	{
-		HitSlots.Add(ActorProxy->MaterialIndex);
-	}
-
-	if (HitSlots.Num() == 0)
+	if (!IsValid(SkelMesh) || !SkelMesh->IsRegistered() || !IsValid(SkelMesh->GetOwner())
+		|| !SkelMesh->GetOwner()->IsA<AMMDActor>() || !SkelMesh->GetOwner()->IsSelected()
+		|| !IsValid(SkelMesh->GetSkeletalMeshAsset()) || SkelMesh->GetSkeletalMeshAsset()->IsCompiling())
 	{
 		ClearOverlay();
 		return false;
 	}
 
-	// 重叠切换（类 Unity）：基于"上次选中的 slot 是否在当前命中集里"判定是否同一区域连点。
-	// 比基于 HitSlots[0] 的旧判定鲁棒：鼠标轻微抖动导致 HitSlots[0] 变化时不会错误重置。
-	if (PickedMaterialSlot >= 0 && HitSlots.Contains(PickedMaterialSlot))
+	// 透明眼睛等部位可能不写入 HitProxy，优先检测 LOD0 上的所有重叠层。
+	TArray<int32> HitSlots;
+	MMDMaterialPicker::TraceSlots(SkelMesh, Click.GetOrigin(), Click.GetDirection(), HitSlots);
+	const int32 MaterialSlot = MMDMaterialPicker::NextSlot(HitSlots, GetPickedSlot(SkelMesh), ActorProxy->MaterialIndex);
+	if (MaterialSlot < 0 || MaterialSlot >= SkelMesh->GetNumMaterials())
 	{
-		// 上次选中的 slot 在当前 HitSlots 里 → 推进到下一个（按距离排序的下一个）
-		int32 LastIdx = HitSlots.IndexOfByKey(PickedMaterialSlot);
-		CycleIndex = (LastIdx + 1) % HitSlots.Num();
+		ClearOverlay();
+		return false;
 	}
-	else
-	{
-		// 新区域或第一次 → 取最近的
-		CycleIndex = 0;
-	}
-	LastHitSlots = HitSlots;
-	LastPrimarySlot = HitSlots[0];
 
-	const int32 MaterialSlot = HitSlots[CycleIndex];
-	// 材质页已显示部位与材质，保留当前焦点，避免自动弹出内容浏览器和重复通知。
-	bStudioPick = Page == MMDStudio::EPage::Materials;
-	if (bStudioPick)
+	// 材质页保留当前焦点，隐藏工作台时仍定位到内容浏览器。
+	if (Page == MMDStudio::EPage::Materials)
 	{
 		ApplyHighlight(SkelMesh, MaterialSlot);
+		bStudioPick = true;
 		return true;
 	}
+	bStudioPick = false;
 
 	// 1. 原材质（替换前取）
 	UMaterialInterface* RealMat = SkelMesh->GetMaterial(MaterialSlot);
@@ -475,3 +427,78 @@ void FMMDMaterialPickerMode::FFactory::OnSelectionChanged(FEditorModeTools& Mode
 		ModeTools.DeactivateMode(FMMDMaterialPickerMode::EM_MaterialPicker);
 	}
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPickerTest, "Ue5MMDTools.Studio.Picker",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPickerTest::RunTest(const FString& Parameters)
+{
+	using namespace MMDMaterialPicker;
+	TArray<FSlotHit> Hits = {{3, 10.0}, {2, 5.0}, {1, 5.0}, {3, 1.0}};
+	TArray<int32> Slots;
+	TestEqual(TEXT("无 CPU 命中时退回视口材质槽"), NextSlot(Slots, INDEX_NONE, 7), 7);
+	OrderedSlots(Hits, Slots);
+	TestTrue(TEXT("最近命中优先、同槽去重、等距时保持顺序"), Slots == TArray<int32>({3, 2, 1}));
+	TestEqual(TEXT("新区域取最近槽"), NextSlot(Slots, 7, 0), 3);
+	TestEqual(TEXT("连续点击切换重叠层"), NextSlot(Slots, 3, 0), 2);
+	TestEqual(TEXT("末层回到首层"), NextSlot(Slots, 1, 0), 3);
+	if (!FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPortraitTest"))) return true;
+
+	AMMDActor* Actor = GEditor && GEditor->GetSelectedActorCount() == 1 ? GEditor->GetSelectedActors()->GetTop<AMMDActor>() : nullptr;
+	USkeletalMeshComponent* Component = Actor ? Actor->GetMeshComponent() : nullptr;
+	if (!TestTrue(TEXT("FileDrop 已选中测试角色"), IsValid(Component) && Component->IsRegistered())) return false;
+	TArray<FVector3f> Positions;
+	const auto* LOD = SkinLOD0(Component, Positions);
+	if (!TestNotNull(TEXT("LOD0 支持批量 CPU 蒙皮"), LOD)) return false;
+
+	// 选面积最大的三角面，沿法线穿过其重心，避免依赖角色朝向和材质命名。
+	const auto* Indices = LOD->MultiSizeIndexContainer.GetIndexBuffer();
+	const FTransform& Transform = Component->GetComponentTransform();
+	int32 ExpectedSlot = INDEX_NONE;
+	FVector Center = FVector::ZeroVector, Direction = FVector::ZeroVector;
+	double BestAreaSq = 0.0;
+	for (const FSkelMeshRenderSection& Section : LOD->RenderSections)
+	{
+		for (uint32 I = Section.BaseIndex; I < Section.BaseIndex + Section.NumTriangles * 3; I += 3)
+		{
+			const uint32 A = Indices->Get(I), B = Indices->Get(I + 1), C = Indices->Get(I + 2);
+			if (!Positions.IsValidIndex(A) || !Positions.IsValidIndex(B) || !Positions.IsValidIndex(C)) continue;
+			const FVector P = Transform.TransformPosition(FVector(Positions[A]));
+			const FVector Q = Transform.TransformPosition(FVector(Positions[B]));
+			const FVector R = Transform.TransformPosition(FVector(Positions[C]));
+			const FVector Normal = FVector::CrossProduct(Q - P, R - P);
+			if (Normal.SizeSquared() <= BestAreaSq) continue;
+			BestAreaSq = Normal.SizeSquared();
+			Center = (P + Q + R) / 3.0;
+			Direction = Normal.GetSafeNormal();
+			ExpectedSlot = Section.MaterialIndex;
+		}
+	}
+	if (!TestTrue(TEXT("测试角色有可拾取的三角面"), ExpectedSlot >= 0 && ExpectedSlot < Component->GetNumMaterials())) return false;
+	Slots.Reset();
+	const double StartTime = FPlatformTime::Seconds();
+	TraceSlots(Component, Center - Direction * 100.0, Direction, Slots);
+	const double TraceMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	AddInfo(FString::Printf(TEXT("[MMDStudio.Picker] Vertices=%d Sections=%d Hits=%d TraceMs=%.3f"),
+		Positions.Num(), LOD->RenderSections.Num(), Slots.Num(), TraceMs));
+	if (!TestTrue(TEXT("批量射线命中预期材质槽"), Slots.Contains(ExpectedSlot))) return false;
+
+	const FLinearColor OldColor = GEngine->GetSelectionOutlineColor();
+	UMaterialInterface* Original = Component->GetMaterial(ExpectedSlot);
+	FMMDMaterialPickerMode Mode;
+	Mode.ApplyHighlight(Component, ExpectedSlot);
+	UPoseableMeshComponent* Overlay = Mode.OverlayMesh.Get();
+	TestTrue(TEXT("描边组件跟随角色并独立选中"), Mode.HasOverlayFor(Component) && Overlay->IsComponentIndividuallySelected());
+	const int32 Next = (ExpectedSlot + 1) % Component->GetNumMaterials();
+	Mode.ApplyHighlight(Component, Next);
+	Mode.ApplyHighlight(Component, Next);
+	TestTrue(TEXT("换槽和重复点击复用描边组件"), Mode.OverlayMesh.Get() == Overlay && Mode.GetPickedSlot(Component) == Next
+		&& Overlay->GetMaterial(Next) == GetInvisibleTranslucentMaterial()
+		&& (Next == ExpectedSlot || Overlay->GetMaterial(ExpectedSlot) == GetClipMaterial()));
+	Mode.ClearOverlay();
+	TestTrue(TEXT("清理后原材质、选区和描边色恢复"), Mode.GetPickedSlot(Component) == INDEX_NONE
+		&& Component->GetMaterial(ExpectedSlot) == Original && Actor->IsSelected() && GEngine->GetSelectionOutlineColor() == OldColor);
+	return true;
+}
+#endif

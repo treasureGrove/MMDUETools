@@ -43,7 +43,8 @@ struct TMMDStandard
         float3 main_light_direction;
         float3 main_light_color;
         int main_light_index;
-        light_tool.GetMainLight(light_data_tex, light_data_texSampler, world_pos,
+        const int light_span = light_tool.ReadLightSpan(light_data_tex);
+        light_tool.GetMainLight(light_data_tex, light_span, world_pos,
                                 main_light_direction, main_light_color, main_light_index);
 
         // 基础色 = 贴图 × 材质漫反射色。
@@ -55,9 +56,11 @@ struct TMMDStandard
         toon_value = lerp(float3(1.0, 1.0, 1.0), toon_value, saturate(toon_strength));
 
         // 场景阴影（级联 PCF）；shadow_strength 控制阴影浓度。
-        float scene_shadow = light_tool.SampleMMDShadow(light_data_tex, light_data_texSampler,
-                                                        mmd_shadow_map, mmd_shadow_mapSampler,
-                                                        Parameters, 0.0);
+        float scene_shadow = 1.0;
+        [branch] if (shadow_strength > 0.0)
+            scene_shadow = light_tool.SampleMMDShadow(light_data_tex, light_data_texSampler,
+                                                      mmd_shadow_map, mmd_shadow_mapSampler,
+                                                      Parameters, 0.0);
         float shadow_factor = lerp(1.0, scene_shadow, saturate(shadow_strength));
 
         // 直接光照（主光）。
@@ -67,14 +70,13 @@ struct TMMDStandard
         // 其余灯：软漫反射叠加（MMD 单灯概念下的多灯自然扩展，权重默认低）。
         if (other_lights_strength > 0.001)
         {
-            static const int max_lights = 16;
             float3 other_light_sum = float3(0.0, 0.0, 0.0);
-            [unroll] for (int light_index = 0; light_index < max_lights; ++light_index)
+            [loop] for (int light_index = 0; light_index < light_span; ++light_index)
             {
                 if (light_index == main_light_index)
                     continue;
                 float4 light_pos, light_color, light_dir, light_extra;
-                light_tool.SampleLight(light_data_tex, light_data_texSampler, light_index,
+                light_tool.SampleLight(light_data_tex, light_index,
                                        light_pos, light_color, light_dir, light_extra);
                 if (light_pos.w < 0.5)
                     continue;
