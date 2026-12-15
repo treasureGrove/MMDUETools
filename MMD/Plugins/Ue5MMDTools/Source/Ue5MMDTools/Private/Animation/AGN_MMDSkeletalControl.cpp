@@ -1,143 +1,78 @@
-// AGN_MMDSkeletalControl.cpp
 #include "AGN_MMDSkeletalControl.h"
-#include "TPMXParser.h"
-#include "Animation/AnimInstanceProxy.h"
 #include "Animation/AnimSingleNodeInstance.h"
-#include "Physics/MMDPhysicsProfile.h"
-#include "Engine/World.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
-#include "AnimationRuntime.h"     
-#include "MMDPhysicsSimulator.h"
-#include "DrawDebugHelpers.h"
-#include "Async/Async.h" 
-#include "Animation/AnimTypes.h"
+#include "Engine/World.h"
+#include "Physics/MMDPhysicsProfile.h"
+#include "Physics/MMDPhysicsSimulator.h"
 
+FAGN_MMDSkeletalControl::FAGN_MMDSkeletalControl() = default;
 
-FAGN_MMDSkeletalControl::FAGN_MMDSkeletalControl()
-    : bEnablePhysics(true)
+bool FAGN_MMDSkeletalControl::IsValidToEvaluate(const USkeleton*, const FBoneContainer&)
 {
+	return bEnablePhysics && bProfileActive && bIsInitialized;
 }
 
-bool FAGN_MMDSkeletalControl::IsValidToEvaluate(
-    const USkeleton* Skeleton,
-    const FBoneContainer& RequiredBones)
-{
-    return true;
-}
 void FAGN_MMDSkeletalControl::EvaluateSkeletalControl_AnyThread(
-    FComponentSpacePoseContext& Output,
-    TArray<FBoneTransform>& OutBoneTransforms)
-{   
-    if (!bEnablePhysics || !bProfileActive || RigidBodySaveDataArray.IsEmpty())
-    {
-        return;
-    }
-    if (SimulatorPtr.IsValid())
-    {
-        SimulatorPtr->ConfigureSimulation(FixedTimeStep, MaxSubSteps);
-        SimulatorPtr->TickMMDPhysics(Output, OutBoneTransforms);
-        OutBoneTransforms.Sort(FCompareBoneTransformIndex());
-    }
-    else
-    {
-        UE_LOG(LogTemp, Warning, TEXT("MMDPhysicsSimulator is not initialized!"));
-    }
+	FComponentSpacePoseContext& Output, TArray<FBoneTransform>& OutBoneTransforms)
+{
+	if (!bEnablePhysics || !bProfileActive || !bIsInitialized) return;
+	SimulatorPtr->ConfigureSimulation(FixedTimeStep, MaxSubSteps);
+	SimulatorPtr->TickMMDPhysics(Output, OutBoneTransforms);
+	OutBoneTransforms.Sort(FCompareBoneTransformIndex());
 }
+
 void FAGN_MMDSkeletalControl::Initialize_AnyThread(const FAnimationInitializeContext& Context)
 {
 	FAnimNode_SkeletalControlBase::Initialize_AnyThread(Context);
+	SimulatorPtr.Reset();
 	AppliedProfileRevision.Invalidate();
-	bProfileActive = true;
-	bProfileAlways = false;
-
-	// 无物理模型正常透传；独立刚体可以没有关节。
-	if (RigidBodySaveDataArray.IsEmpty())
-	{
-		SimulatorPtr.Reset();
-		bIsInitialized = false;
-		return;
-	}
-	if (!SimulatorPtr.IsValid())
-	{
-		SimulatorPtr = MakeShared<FMMDPhysicsSimulator, ESPMode::ThreadSafe>();
-	}
-    bIsInitialized = SimulatorPtr->InitializeFromPMX(RigidBodySaveDataArray, JointSaveDataArray,
-        Context.AnimInstanceProxy->GetSkelMeshComponent());
-    SimulatorPtr->ConfigureSimulation(FixedTimeStep, MaxSubSteps);
+	bIsInitialized = false;
+	bProfileActive = false;
 }
+
 void FAGN_MMDSkeletalControl::PreUpdate(const UAnimInstance* Instance)
 {
 	USkeletalMeshComponent* Component = Instance ? Instance->GetSkelMeshComponent() : nullptr;
-	if (!Component || !SimulatorPtr || RigidBodySaveDataArray.IsEmpty()) return;
-	const auto* Profile = Component->GetAssetUserData<UMMDPhysicsProfile>();
+	const auto* Profile = Component ? Component->GetAssetUserData<UMMDPhysicsProfile>() : nullptr;
 	if (Profile && Profile->Mesh != Component->GetSkeletalMeshAsset()) Profile = nullptr;
 	const auto* Single = Cast<UAnimSingleNodeInstance>(Instance);
-	const bool bPlaying = Single ? Single->IsPlaying() : (Component->GetWorld() && Component->GetWorld()->IsGameWorld());
-	const bool bActive = !Profile || Profile->ShouldSimulate(bPlaying);
+	const bool bPlaying = Single ? Single->IsPlaying() : (Component && Component->GetWorld() && Component->GetWorld()->IsGameWorld());
+	PreparePhysics(Component, Profile, RigidBodySaveDataArray, JointSaveDataArray,
+		!Profile || Profile->ShouldSimulate(bPlaying), Single && Profile && Profile->Mode == EMMDPhysicsMode::Playback);
+}
+
+void FAGN_MMDSkeletalControl::PreparePhysics(USkeletalMeshComponent* Component, const UMMDPhysicsProfile* Profile,
+	const TArray<FMMDPhysicsRigidBodyData>& Bodies, const TArray<FMMDPhysicsJointData>& Joints,
+	bool bActive, bool bHoldPose)
+{
+	// 仅在游戏线程读取组件和覆盖数据。暂停保留上一次的世界，关闭或修改参数则作废。
 	const FGuid Revision = Profile ? Profile->Revision : FGuid();
-	bProfileAlways = Profile && Profile->Mode == EMMDPhysicsMode::Always;
-	// 在游戏线程应用实例覆盖。撤销、切换模式或恢复原始数据均重新同步初始姿态。
-	// 单动画暂停时保留模拟器，继续播放从上一物理帧推进。
-	if (Revision != AppliedProfileRevision || (!Single && bActive && !bProfileActive))
+	const bool bEnabled = bEnablePhysics && Component && !Bodies.IsEmpty();
+	bProfileActive = bEnabled && bActive;
+	if (!bEnabled || (!bActive && !bHoldPose) || AppliedProfileRevision != Revision)
 	{
-		TArray<FMMDPhysicsRigidBodyData> Bodies = RigidBodySaveDataArray;
-		TArray<FMMDPhysicsJointData> Joints = JointSaveDataArray;
-		if (Profile) Profile->Apply(Bodies, Joints);
-		bIsInitialized = SimulatorPtr->InitializeFromPMX(Bodies, Joints, Component);
-		if (Profile) SimulatorPtr->ConfigureEnvironment(Profile->Gravity, Profile->bFloor);
+		SimulatorPtr.Reset();
+		bIsInitialized = false;
 		AppliedProfileRevision = Revision;
 	}
-	bProfileActive = bActive;
+	if (!bProfileActive || SimulatorPtr.IsValid()) return;
+
+	// 先合并实例参数再创建一次世界。没有覆盖的数组直接借用，模拟器不保存引用。
+	TArray<FMMDPhysicsRigidBodyData> EditedBodies;
+	TArray<FMMDPhysicsJointData> EditedJoints;
+	if (Profile)
+	{
+		if (!Profile->RigidOverrides.IsEmpty()) EditedBodies = Bodies;
+		if (!Profile->JointOverrides.IsEmpty()) EditedJoints = Joints;
+		Profile->Apply(EditedBodies, EditedJoints);
+	}
+	SimulatorPtr = MakeShared<FMMDPhysicsSimulator, ESPMode::ThreadSafe>();
+	bIsInitialized = SimulatorPtr->InitializeFromPMX(EditedBodies.IsEmpty() ? Bodies : EditedBodies,
+		EditedJoints.IsEmpty() ? Joints : EditedJoints, Component);
+	if (bIsInitialized && Profile) SimulatorPtr->ConfigureEnvironment(Profile->Gravity, Profile->bFloor);
 }
 
-void FAGN_MMDSkeletalControl::InitializeBoneReferences(const FBoneContainer& RequiredBones)
+void FAGN_MMDSkeletalControl::InitializeBoneReferences(const FBoneContainer&)
 {
-   
-}
-void FAGN_MMDSkeletalControl::BuildBoneWorldArray(FComponentSpacePoseContext& Output, TArray<FTransform>& OutWorld)
-{
-    const USkeletalMeshComponent* SkelComp = Output.AnimInstanceProxy ? Output.AnimInstanceProxy->GetSkelMeshComponent() : nullptr;
-    if (!SkelComp) { OutWorld.Reset(); return; }
-
-    const USkeletalMesh* Mesh = SkelComp->GetSkeletalMeshAsset();
-    const int32 NumMeshBones = SkelComp->GetNumBones();
-    OutWorld.SetNum(NumMeshBones);
-
-    const FTransform C2W = SkelComp->GetComponentTransform();
-    const FBoneContainer& BoneContainer = Output.AnimInstanceProxy->GetRequiredBones();
-
-    // 仅当有 Mesh 才构建 RefCS
-    TArray<FTransform> RefCS;
-    const bool bHaveRef = (Mesh != nullptr);
-    if (bHaveRef)
-    {
-        const FReferenceSkeleton& RefSkel = Mesh->GetRefSkeleton();
-        const TArray<FTransform>& RefLocal = RefSkel.GetRefBonePose();
-        RefCS.SetNum(NumMeshBones);
-        for (int32 i = 0; i < NumMeshBones; ++i)
-        {
-            const int32 Parent = RefSkel.GetParentIndex(i);
-            RefCS[i] = (Parent >= 0) ? (RefLocal[i] * RefCS[Parent]) : RefLocal[i];
-        }
-    }
-
-    for (int32 MeshIndex = 0; MeshIndex < NumMeshBones; ++MeshIndex)
-    {
-        const FCompactPoseBoneIndex CPIndex = BoneContainer.MakeCompactPoseIndex(FMeshPoseBoneIndex(MeshIndex));
-        if (CPIndex.IsValid())
-        {
-            const FTransform BoneCS = Output.Pose.GetComponentSpaceTransform(CPIndex);
-            OutWorld[MeshIndex] = BoneCS * C2W;
-        }
-        else if (bHaveRef)
-        {
-            OutWorld[MeshIndex] = RefCS[MeshIndex] * C2W;
-        }
-        else
-        {
-            // 用 Identity 标记“无效”，上层据此跳过，不制造“世界=组件”的假数据
-            OutWorld[MeshIndex] = FTransform::Identity;
-        }
-    }
 }

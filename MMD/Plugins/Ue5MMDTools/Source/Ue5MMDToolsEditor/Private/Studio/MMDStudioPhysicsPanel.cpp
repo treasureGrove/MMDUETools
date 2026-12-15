@@ -44,6 +44,7 @@ class SPhysicsPanel final : public SCompoundWidget
 	using FSequenceEditor = ULevelSequenceEditorBlueprintLibrary;
 	TWeakObjectPtr<USkeletalMeshComponent> Current;
 	TWeakObjectPtr<USkeletalMesh> CurrentModel;
+	TWeakObjectPtr<const UMMDModelDataAsset> CurrentData;
 	bool bManual = false;
 	double NextCheck = 0.;
 	int32 Warmup = 30;
@@ -90,6 +91,7 @@ class SPhysicsPanel final : public SCompoundWidget
 	{
 		FTarget T;
 		USkeletalMeshComponent* Selected = T.Resolve() ? T.Mesh : nullptr;
+		CurrentData = Selected ? T.Data : nullptr;
 		USkeletalMesh* SelectedModel = Selected ? Selected->GetSkeletalMeshAsset() : nullptr;
 		if (Current.Get() != Selected || CurrentModel.Get() != SelectedModel || Current.IsStale())
 		{
@@ -112,6 +114,17 @@ class SPhysicsPanel final : public SCompoundWidget
 		}
 	}
 
+	// 只读控件共用本次面板刷新解析的角色。写入和正式回放仍重新校验当前选择。
+	bool ReadTarget(FTarget& Target) const
+	{
+		Target.Mesh = Current.Get();
+		Target.Data = CurrentData.Get();
+		if (!Target.Mesh || !Target.Data || !CurrentModel.IsValid() || Target.Mesh->GetSkeletalMeshAsset() != CurrentModel.Get()) return false;
+		Target.Profile = Target.Mesh->GetAssetUserData<UMMDPhysicsProfile>();
+		if (Target.Profile && Target.Profile->Mesh != CurrentModel.Get()) Target.Profile = nullptr;
+		return true;
+	}
+
 	static FGuid AnimationGuid(UAnimSequence* Sequence)
 	{
 		const IAnimationDataModel* Model = Sequence ? Sequence->GetDataModel() : nullptr;
@@ -121,7 +134,7 @@ class SPhysicsPanel final : public SCompoundWidget
 	bool CurrentCache(bool bVerify = false)
 	{
 		FTarget T;
-		if (Baked.IsEmpty() || Motion != BakedFrom || !SourceGuid.IsValid() || !BakedGuid.IsValid() || !T.Resolve()
+		if (Baked.IsEmpty() || Motion != BakedFrom || !SourceGuid.IsValid() || !BakedGuid.IsValid() || !(bVerify ? T.Resolve() : ReadTarget(T))
 			|| Settings.Component.Get() != T.Mesh || Settings.Mesh.Get() != T.Mesh->GetSkeletalMeshAsset()
 			|| !Settings.Mesh->GetSkeleton() || Settings.Mesh->GetSkeleton()->GetGuid() != SkeletonGuid
 			|| Settings.Rate != Rate || Settings.Warmup != Warmup || !Settings.ToWorld.Equals(T.Mesh->GetComponentTransform())) return false;
@@ -221,10 +234,10 @@ class SPhysicsPanel final : public SCompoundWidget
 		{
 			Row->AddSlot().FillWidth(1).Padding(2, 0)[SNew(SNumericEntryBox<double>)
 				.MinDesiredValueWidth(26).MinValue(Min * Scale).MaxValue(Max * Scale).MaxFractionalDigits(4)
-				.Value_Lambda([GetVector, Axis, Scale]() -> TOptional<double>
+				.Value_Lambda([this, GetVector, Axis, Scale]() -> TOptional<double>
 				{
 					FTarget Target;
-					if (!Target.Resolve()) return {};
+					if (!ReadTarget(Target)) return {};
 					const int32 I = SelectedIndex(Target, std::is_same_v<Record, FMMDPhysicsJointData>);
 					if (I == INDEX_NONE) return {};
 					return GetVector(Target, I)[Axis] * Scale;
@@ -270,10 +283,10 @@ class SPhysicsPanel final : public SCompoundWidget
 			{
 				const TCHAR* Name = Mode == 0 ? TEXT("跟随骨骼") : Mode == 1 ? TEXT("物理演算") : TEXT("物理 + 骨骼");
 				Types->AddSlot().Padding(1)[SNew(SCheckBox).Style(FAppStyle::Get(), "ToggleButtonCheckbox")
-					.IsChecked_Lambda([Mode]
+					.IsChecked_Lambda([this, Mode]
 					{
 						FTarget Target;
-						const int32 I = Target.Resolve() ? SelectedIndex(Target, false) : INDEX_NONE;
+						const int32 I = ReadTarget(Target) ? SelectedIndex(Target, false) : INDEX_NONE;
 						return I != INDEX_NONE && Target.Body(I).PhysicsMode == Mode ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 					})
 					.OnCheckStateChanged_Lambda([this, Mode](ECheckBoxState State)
@@ -289,10 +302,10 @@ class SPhysicsPanel final : public SCompoundWidget
 			VectorRow(Rows, TEXT("刚体位置"), TEXT("position"), &FBody::ShapePosition, -10000, 10000);
 			VectorRow(Rows, TEXT("旋转 °"), TEXT("rotation"), &FBody::ShapeRotation, -100, 100, true);
 			VectorRow(Rows, TEXT("尺寸"), TEXT("size"), &FBody::ShapeSize, 0, 1000);
-			Rows.AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([]
+			Rows.AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]
 			{
 				FTarget Target;
-				const int32 I = Target.Resolve() ? SelectedIndex(Target, false) : INDEX_NONE;
+				const int32 I = ReadTarget(Target) ? SelectedIndex(Target, false) : INDEX_NONE;
 				if (I == INDEX_NONE) return FText::GetEmpty();
 				const int32 Type = Target.Body(I).ShapeType;
 				return FText::FromString(Type == 0 ? TEXT("球体 · X 为半径") : Type == 1 ? TEXT("盒体 · 三轴尺寸") : TEXT("胶囊 · X 为半径，Y 为柱高"));
@@ -300,10 +313,10 @@ class SPhysicsPanel final : public SCompoundWidget
 		}
 		Rows.AddSlot().AutoHeight().Padding(0, 4)[SNew(SButton)
 			.Text(FText::FromString(bJoint ? TEXT("还原当前关节") : TEXT("还原当前刚体")))
-			.IsEnabled_Lambda([bJoint]
+			.IsEnabled_Lambda([this, bJoint]
 			{
 				FTarget Target;
-				if (!Target.Resolve() || !Target.Profile) return false;
+				if (!ReadTarget(Target) || !Target.Profile) return false;
 				const int32 I = SelectedIndex(Target, bJoint);
 				return bJoint ? Target.Profile->JointOverrides.Contains(I) : Target.Profile->RigidOverrides.Contains(I);
 			})
@@ -326,8 +339,8 @@ class SPhysicsPanel final : public SCompoundWidget
 
 	void Index(SVerticalBox& Rows, bool bJoint)
 	{
-		Numeric(Rows, bJoint?TEXT("关节编号"):TEXT("刚体编号"),[bJoint]()->TOptional<double>{
-			FTarget T; if (!T.Resolve()) return {};
+		Numeric(Rows, bJoint?TEXT("关节编号"):TEXT("刚体编号"),[this, bJoint]()->TOptional<double>{
+			FTarget T; if (!ReadTarget(T)) return {};
 			return T.Profile ? double(bJoint?T.Profile->SelectedJoint:T.Profile->SelectedBody) : 0.;
 		},[this,bJoint](double V){
 			FTarget T;
@@ -340,8 +353,8 @@ class SPhysicsPanel final : public SCompoundWidget
 			else Status->SetText(FText::FromString(TEXT("下标越界，已保留原选择。")));
 			GEditor->RedrawLevelEditingViewports(false);
 		},0,100000,0);
-		Rows.AddSlot().AutoHeight().Padding(0,4)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([bJoint]{
-			FTarget T; if (!T.Resolve()) return FText::GetEmpty();
+		Rows.AddSlot().AutoHeight().Padding(0,4)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this, bJoint]{
+			FTarget T; if (!ReadTarget(T)) return FText::GetEmpty();
 			const int32 I=T.Profile ? (bJoint ? T.Profile->SelectedJoint : T.Profile->SelectedBody) : 0;
 			if (bJoint && T.Data->Joints.IsValidIndex(I)) return FText::FromString(FString::Printf(TEXT("%s　%d ↔ %d"),*T.Joint(I).Name,T.Joint(I).RigidBodyIndexA,T.Joint(I).RigidBodyIndexB));
 			if (!bJoint && T.Data->Rigids.IsValidIndex(I)) return FText::FromString(T.Body(I).Name);
@@ -362,10 +375,10 @@ class SPhysicsPanel final : public SCompoundWidget
 		auto AddMode = [this, Modes](const TCHAR* Label, FString Key, EMMDPhysicsMode Id)
 		{
 			Modes->AddSlot().Padding(0, 0, 4, 2)[SNew(SCheckBox).Style(FAppStyle::Get(), "ToggleButtonCheckbox")
-				.IsChecked_Lambda([Id]
+				.IsChecked_Lambda([this, Id]
 				{
 					FTarget T;
-					if (!T.Resolve()) return ECheckBoxState::Unchecked;
+					if (!ReadTarget(T)) return ECheckBoxState::Unchecked;
 					const auto Mode = T.Profile ? T.Profile->Mode : EMMDPhysicsMode::Playback;
 					return Mode == Id ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 				})
@@ -508,10 +521,10 @@ class SPhysicsPanel final : public SCompoundWidget
 		auto Toggle = [this](SVerticalBox& Rows, const TCHAR* Label, FString Key, bool UMMDPhysicsProfile::* Flag)
 		{
 			Rows.AddSlot().AutoHeight().Padding(0, 3)[SNew(SCheckBox)
-				.IsChecked_Lambda([Flag]
+				.IsChecked_Lambda([this, Flag]
 				{
 					FTarget T;
-					return T.Resolve() && T.Profile && T.Profile->*Flag ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+					return ReadTarget(T) && T.Profile && T.Profile->*Flag ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 				})
 				.OnCheckStateChanged_Lambda([this, Key](ECheckBoxState State)
 				{
@@ -522,10 +535,10 @@ class SPhysicsPanel final : public SCompoundWidget
 		};
 		const auto Options = Fold(Main, TEXT("模拟与烘焙设置"));
 		Toggle(*Options, TEXT("地面碰撞 · Z = 0"), TEXT("floor"), &UMMDPhysicsProfile::bFloor);
-		Numeric(*Options, TEXT("重力 m/s²"), []() -> TOptional<double>
+		Numeric(*Options, TEXT("重力 m/s²"), [this]() -> TOptional<double>
 		{
 			FTarget T;
-			if (!T.Resolve()) return {};
+			if (!ReadTarget(T)) return {};
 			return T.Profile ? T.Profile->Gravity : 9.8;
 		}, [this](double V)
 		{
@@ -542,7 +555,7 @@ class SPhysicsPanel final : public SCompoundWidget
 		Options->AddSlot().AutoHeight().Padding(0, 6)[SNew(SButton).Text(FText::FromString(TEXT("重置模拟姿势")))
 			.OnClicked_Lambda([this]{ Run(TEXT("physics.reset"), {}); return FReply::Handled(); })];
 		Options->AddSlot().AutoHeight()[SNew(SButton).Text(FText::FromString(TEXT("恢复角色原始物理设置…")))
-			.IsEnabled_Lambda([]{ FTarget T; return T.Resolve() && T.Profile; })
+			.IsEnabled_Lambda([this]{ FTarget T; return ReadTarget(T) && T.Profile; })
 			.OnClicked_Lambda([this]
 			{
 				FTarget T;
@@ -558,7 +571,7 @@ class SPhysicsPanel final : public SCompoundWidget
 		Toggle(*Bodies, TEXT("在视口显示并点选刚体"), TEXT("show_bodies"), &UMMDPhysicsProfile::bShowBodies);
 		Index(*Bodies, false);
 		auto Scalar=[this, Bodies](const TCHAR* Label,const FString& Key,auto Field,double Max,int32 Precision=3){
-			Numeric(*Bodies, Label,[Field]()->TOptional<double>{ FTarget T; if (!T.Resolve()) return {}; int32 I=T.Profile?T.Profile->SelectedBody:0; if (!T.Data->Rigids.IsValidIndex(I)) return {};return double(T.Body(I).*Field);},
+			Numeric(*Bodies, Label,[this, Field]()->TOptional<double>{ FTarget T; if (!ReadTarget(T)) return {}; int32 I=T.Profile?T.Profile->SelectedBody:0; if (!T.Data->Rigids.IsValidIndex(I)) return {};return double(T.Body(I).*Field);},
 				[this,Key](double V){FTarget T; if (!T.Resolve()) return;FJsonObject A;A.SetNumberField(TEXT("index"),T.Profile?T.Profile->SelectedBody:0);A.SetNumberField(Key,V);Run(TEXT("physics.body"),A);},0,Max,Precision);
 		};
 		Scalar(TEXT("质量"),TEXT("mass"),&FMMDPhysicsRigidBodyData::Mass,10000);

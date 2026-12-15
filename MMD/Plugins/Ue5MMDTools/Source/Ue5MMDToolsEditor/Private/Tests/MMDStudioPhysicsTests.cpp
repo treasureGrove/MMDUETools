@@ -2,6 +2,11 @@
 #include "Studio/MMDStudioPhysicsInternal.h"
 #include "Physics/MMDPhysicsSimulator.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Animation/MMDPhysicsPlaybackAnimInstance.h"
+#include "Animation/AnimSequence.h"
+#include "Editor.h"
+#include "Engine/SkeletalMesh.h"
+#include "Misc/Crc.h"
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -104,4 +109,137 @@ bool FMMDStudioPhysicsFloorTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("关闭地面后继续下落"), Advance() < 0.);
 	return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsWorkTest, "Ue5MMDTools.Studio.Physics.Work",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsWorkTest::RunTest(const FString&)
+{
+	FString MeshPath, AnimPath;
+	if (!FParse::Value(FCommandLine::Get(), TEXT("MMDStudioPhysicsPerf="), MeshPath)) return true;
+	if (!FParse::Value(FCommandLine::Get(), TEXT("MMDStudioPhysicsAnim="), AnimPath)) return false;
+	auto* Mesh = LoadObject<USkeletalMesh>(nullptr, *MeshPath);
+	auto* Animation = LoadObject<UAnimSequence>(nullptr, *AnimPath);
+	const auto* Meta = Mesh ? Mesh->GetAssetUserData<UMMDSkeletalMeshUserData>() : nullptr;
+	if (!TestTrue(TEXT("物理测速需要同骨架动作与刚体"), Meta && Meta->ModelDataAsset && !Meta->ModelDataAsset->Rigids.IsEmpty()
+		&& Animation && Animation->GetSkeleton() == Mesh->GetSkeleton())) return false;
+	TStrongObjectPtr<USkeletalMeshComponent> Component(NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient));
+	Component->SetDisablePostProcessBlueprint(true);
+	Component->SetSkeletalMesh(Mesh);
+	Component->RegisterComponentWithWorld(GEditor->GetEditorWorldContext().World());
+	Component->SetComponentTickEnabled(false);
+	const auto* Data = Meta->ModelDataAsset.Get();
+	const FTransform World(FRotator(0., 18., 0.), FVector(2., -4., 12.));
+	Component->SetWorldTransform(World);
+	const auto& Ref = Mesh->GetRefSkeleton();
+	TArray<FTransform> Rest = Ref.GetRefBonePose();
+	for (int32 I = 1; I < Rest.Num(); ++I) Rest[I] *= Rest[Ref.GetParentIndex(I)];
+	AddInfo(FString::Printf(TEXT("[MMDPerf] physics bones=%d bodies=%d joints=%d"), Rest.Num(), Data->Rigids.Num(), Data->Joints.Num()));
+	// 哈希各帧全部骨骼的位移和旋转，避免仅对照最后一帧。校验与复制不计入求解耗时。
+	uint32 Digest = 0;
+	auto HashPose = [&](const TArray<FTransform>& Pose)
+	{
+		for (const FTransform& Bone : Pose)
+		{
+			const FVector T = Bone.GetTranslation();
+			const FQuat Q = Bone.GetRotation();
+			Digest = FCrc::MemCrc32(&T, sizeof(T), Digest);
+			Digest = FCrc::MemCrc32(&Q, sizeof(Q), Digest);
+		}
+	};
+	auto LogTimes = [&](const TCHAR* Name, TArray<double>& Times)
+	{
+		Times.Sort();
+		AddInfo(FString::Printf(TEXT("[MMDPerf] physics %s n=%d median=%.4f p95=%.4f ms pose=%08x"),
+			Name, Times.Num(), Times[(Times.Num()-1)/2], Times[FMath::CeilToInt(Times.Num()*.95)-1], Digest));
+		Digest = 0;
+		Times.Reset();
+	};
+	TArray<double> Times;
+	FMMDPhysicsSimulator Sim;
+	TArray<FTransform> Pose;
+	if (!Sim.InitializeFromPMX(Data->Rigids, Data->Joints, Component.Get())) { Component->DestroyComponent(); return false; }
+	for (int32 Frame = 0; Frame < 360; ++Frame)
+	{
+		Pose = Rest;
+		const FVector Offset(0., FMath::Sin(Frame * .03) * 2., 0.);
+		for (auto& Bone : Pose) Bone.AddToTranslation(Offset);
+		const double Begin = FPlatformTime::Seconds();
+		Sim.TickMMDPhysicsOnComponentTransforms(Pose, World, 1.f / 60.f);
+		if (Frame >= 60) Times.Add(1000. * (FPlatformTime::Seconds() - Begin));
+		HashPose(Pose);
+	}
+	LogTimes(TEXT("component"), Times);
+	auto* Profile = NewObject<UMMDPhysicsProfile>(Component.Get());
+	Profile->Mesh = Mesh;
+	Profile->Revision = FGuid::NewGuid();
+	Component->AddAssetUserData(Profile);
+	auto* Player = UMMDPhysicsPlaybackAnimInstance::PlayMMDAnimation(Component.Get(), Animation, true, true);
+	if (!TestNotNull(TEXT("创建临时物理播放器"), Player)) { Component->DestroyComponent(); return false; }
+	auto Advance = [&](){ Component->TickAnimation(1.f / 60.f, false); Component->RefreshBoneTransforms(); };
+	const uint64 InitialWorlds = FMMDPhysicsSimulator::WorldCreations.Load();
+	for (int32 Frame = 0; Frame < 360; ++Frame)
+	{
+		const double Begin = FPlatformTime::Seconds();
+		Advance();
+		if (Frame >= 60) Times.Add(1000. * (FPlatformTime::Seconds() - Begin));
+		HashPose(Component->GetComponentSpaceTransforms());
+	}
+	LogTimes(TEXT("playback"), Times);
+	TestTrue(TEXT("物理已启动"), Player->IsPhysicsInitialized());
+	const uint64 PlayingWorlds = FMMDPhysicsSimulator::WorldCreations.Load() - InitialWorlds;
+	Player->SetPlaying(false);
+	const uint64 Steps = FMMDPhysicsSimulator::SimulationCalls.Load();
+	for (int32 I = 0; I < 120; ++I) Advance();
+	TestEqual(TEXT("暂停不再推进模拟"), FMMDPhysicsSimulator::SimulationCalls.Load(), Steps);
+	const uint64 BeforeReset = FMMDPhysicsSimulator::WorldCreations.Load();
+	Player->SetPlaying(true);
+	for (int32 I = 0; I < 20; ++I)
+	{
+		Player->SeekMMDAnimation(0.f);
+		const double Begin = FPlatformTime::Seconds();
+		Advance();
+		Times.Add(1000. * (FPlatformTime::Seconds() - Begin));
+		HashPose(Component->GetComponentSpaceTransforms());
+	}
+	LogTimes(TEXT("seek"), Times);
+	const uint64 SeekWorlds = FMMDPhysicsSimulator::WorldCreations.Load() - BeforeReset;
+	const uint64 BeforeOffSteps = FMMDPhysicsSimulator::SimulationCalls.Load();
+	const uint64 BeforeOff = FMMDPhysicsSimulator::WorldCreations.Load();
+	Profile->Mode = EMMDPhysicsMode::Off;
+	Profile->Revision = FGuid::NewGuid();
+	Player->ResetPhysics();
+	Advance();
+	AddInfo(FString::Printf(TEXT("[MMDPerf] physics builds play=%llu seek=%llu off=%llu"), PlayingWorlds, SeekWorlds, FMMDPhysicsSimulator::WorldCreations.Load() - BeforeOff));
+	TestEqual(TEXT("启播只创建一次"), PlayingWorlds, uint64(1));
+	TestEqual(TEXT("每次跳转只创建一次"), SeekWorlds, uint64(20));
+	TestEqual(TEXT("关闭时不创建世界"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff);
+	TestEqual(TEXT("关闭时不推进"), FMMDPhysicsSimulator::SimulationCalls.Load(), BeforeOffSteps);
+	TestFalse(TEXT("关闭后清除初始化标记"), Player->IsPhysicsInitialized());
+	Profile->Mode = EMMDPhysicsMode::Playback;
+	Profile->Revision = FGuid::NewGuid();
+	Player->SetPlaying(false);
+	Advance();
+	TestEqual(TEXT("未播放时延迟创建"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff);
+	Player->SetPlaying(true);
+	Advance();
+	TestEqual(TEXT("恢复时创建一次"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff + 1);
+	Profile->bShowBodies = true;
+	Advance();
+	TestEqual(TEXT("显示辅助线不重建"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff + 1);
+	Profile->RigidOverrides.Add(0, Data->Rigids[0]);
+	Profile->Revision = FGuid::NewGuid();
+	Advance();
+	Advance();
+	TestEqual(TEXT("单独覆盖刚体只重建一次"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff + 2);
+	Component->RemoveUserDataOfClass(UMMDPhysicsProfile::StaticClass());
+	Advance();
+	TestEqual(TEXT("恢复源物理只重建一次"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff + 3);
+	Player->SetPhysicsEnabled(false);
+	Advance();
+	TestFalse(TEXT("播放器禁用清除状态"), Player->IsPhysicsInitialized());
+	TestEqual(TEXT("播放器禁用不重建"), FMMDPhysicsSimulator::WorldCreations.Load(), BeforeOff + 3);
+	Component->DestroyComponent();
+	return true;
+}
+
 #endif

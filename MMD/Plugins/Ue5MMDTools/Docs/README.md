@@ -8,7 +8,7 @@
 
 ## 当前维护说明
 
-- [轻量预览与测速](MMD_STUDIO_WORKBENCH.md#轻量预览与测速)、[1080p 转动视口实测](Screenshots/2026-12-15-studio-lightweight/README.md)（2026-12-15）
+- [关卡视口与测速](MMD_STUDIO_WORKBENCH.md#关卡视口与测速)、[物理开销与 1080p 转视口实测](Screenshots/2026-12-15-studio-physics/README.md)（2026-12-15）
 - [工作台材质库与预设恢复](MMD_STUDIO_WORKBENCH.md#材质)、[物理](MMD_STUDIO_WORKBENCH.md#物理)、[输出](MMD_STUDIO_WORKBENCH.md#输出)
 - [经典角色近景和换材质性能实测](Screenshots/2026-12-15-studio-performance/README.md)（2026-12-15）
 - [命令行导入 PMX／VMD 与 JSON 报告](CLI.md)

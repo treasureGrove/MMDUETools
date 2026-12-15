@@ -45,11 +45,10 @@ struct BulletMMDRigidRuntime
     btCollisionShape* Shape = nullptr;
     btRigidBody* Body = nullptr;
     FMMDMotionState* MotionState = nullptr;
-    int RelatedBoneIndex = -1;
+    int32 MeshBoneIndex = INDEX_NONE;
     btTransform ShapeOffset;
+    btTransform InverseShapeOffset;
     int32 PhysicsMode = 0; // 0=Kinematic, 1=Dynamic, 2=BoneTracked
-    int CollisionGroup = -1;
-    int CollisionMask = -1;
 };
 
 class UE5MMDTOOLS_API FMMDPhysicsSimulator
@@ -60,42 +59,28 @@ public:
 
 	bool InitializeFromPMX(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid, const TArray<FMMDPhysicsJointData>& SaveJoint,
         USkeletalMeshComponent* InSkelComp);
-  /*  void GameThreadTick(float DeltaSeconds);*/
 
     void ConfigureSimulation(float InFixedTimeStep, int32 InMaxSubSteps);
     void ConfigureEnvironment(float Gravity, bool bFloor);
     static FTransform ModelTransform(const FVector& Position, const FVector& Rotation);
-    void InitializeBulletWorld();
+    void InitializeBulletWorld(int32 BodyCount = 1024);
     void InitializeRigidBody(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid);
     void InitializeJoints(const TArray<FMMDPhysicsJointData>& SaveJoint);
     void StepSimulationMMD(float DeltaSeconds);
     void Shutdown();
 
-    // MMD Tick ����
-    void PreSyncKinematicFromBones(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms);
-    void PostSyncBonesFromPhysics(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms);
     void TickMMDPhysics(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms);
     void TickMMDPhysicsOnComponentTransforms(TArray<FTransform>& InOutComponentTransforms, const FTransform& ComponentToWorld, float DeltaSeconds);
 
-    //void CaptureSnapshot(FMMDPhysicsSimSnapshot& OutSnapshot) const;
-    //bool ApplySnapshot(const FMMDPhysicsSimSnapshot& InSnapshot, bool bRespectKinematic = true);
-
-    //bool ForceApplySnapshot(const FMMDPhysicsSimSnapshot& InSnapshot)
-    //{
-    //    bFirstSyncDone = true;
-    //    return ApplySnapshot(InSnapshot, /*bRespectKinematic*/false);
-    //}
-
-    //void DebugDraw();
-    void SetDebugEnabled(bool bEnable);
-
-    //USkeletalMeshComponent* GetOwnerSkelComp() const { return OwnerSkelComp.Get(); }
     bool IsInitialized() const { return bInitialized; }
+#if WITH_EDITOR || WITH_DEV_AUTOMATION_TESTS
+    static TAtomic<uint64> WorldCreations;
+    static TAtomic<uint64> SimulationCalls;
+#endif
 
-    //void Shutdown();
 private:
-    void SyncRigidBodiesFromBones(FComponentSpacePoseContext& InPose, bool bResetVelocities);
-    void SyncRigidBodiesFromComponentTransforms(const TArray<FTransform>& ComponentTransforms, const FTransform& ComponentToWorld, bool bResetVelocities);
+    template<typename ReadBone, typename WriteBone>
+    void TickPose(const FTransform& ComponentToWorld, float DeltaSeconds, ReadBone Read, WriteBone Write);
     btDefaultCollisionConfiguration* CollisionConfiguration = nullptr;
     btCollisionDispatcher* Dispatcher = nullptr;
     btDbvtBroadphase* Broadphase = nullptr;
@@ -105,7 +90,6 @@ private:
     TArray<btGeneric6DofSpringConstraint*> BulletJoints;
     
     bool bInitialized = false;
-    static constexpr float UnitScale = 8.f;          // UE cm per PMX unit (mesh builder uses 8)
     int32 MaxSubSteps = 4;
     float FixedTimeStep = 1.f / 60.f;
     float MaxDeltaSeconds = 1.f / 15.f;
@@ -115,8 +99,8 @@ private:
     btRigidBody* FloorBody = nullptr;
 
 	TArray<BulletMMDRigidRuntime> BulletRigidsRuntime;
-    //TArray<BulletMMDJointsRuntime>
-    // PMX->UE bone index global offset (handles extra Root added by mesh builder).
-    int32 BoneIndexOffset = 0;
+    // 下标保留 PMX 原顺序，同骨多刚体按原顺序写回。
+    TArray<int32> DrivenByBones;
+    TArray<int32> DrivingBones;
 	USkeletalMeshComponent* OwnerSkelComp = nullptr;
 };

@@ -1,4 +1,6 @@
-# 轻量预览的 1080p 实测
+# 轻量预览的 1080p 实测（历史）
+
+该分档已在同日移除。当前工作台沿用 UE 关卡视口画质，见[物理与视口实测](../2026-12-15-studio-physics/README.md)。
 
 2026-12-15 使用 UE 5.8.4 / CL58902052 Win64 Development、DX12、RTX 5060 Ti 16 GB，在 /Game/MMDLighting/LE_Studio3Point 中离屏运行。单个 StudioDancer_G 角色，35 个经典材质槽，半身取景并选中角色。测试角色、临时实例、完整日志均未提交。
 

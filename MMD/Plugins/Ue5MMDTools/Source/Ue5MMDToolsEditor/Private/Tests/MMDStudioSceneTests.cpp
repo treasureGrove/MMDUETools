@@ -1,7 +1,10 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Studio/MMDStudioService.h"
 #include "Studio/MMDStudioFrameStats.h"
-#include "Studio/MMDStudioViewport.h"
+#include "Studio/MMDStudioPhysicsInternal.h"
+#include "Animation/AnimSequence.h"
+#include "Engine/SkeletalMesh.h"
+#include "Physics/MMDPhysicsSimulator.h"
 #include "Slate/SceneViewport.h"
 #include "Studio/MMDStudioMaterialPortrait.h"
 #include "CineCameraActor.h"
@@ -101,6 +104,105 @@ namespace
 		return nullptr;
 	}
 
+	struct FStudioPhysicsCounts
+	{
+		uint64 Worlds = FMMDPhysicsSimulator::WorldCreations.Load();
+		uint64 Calls = FMMDPhysicsSimulator::SimulationCalls.Load();
+
+		void CheckIdle(FAutomationTestBase& Test, const TCHAR* Phase) const
+		{
+			const uint64 Builds = FMMDPhysicsSimulator::WorldCreations.Load() - Worlds;
+			const uint64 Steps = FMMDPhysicsSimulator::SimulationCalls.Load() - Calls;
+			Test.AddInfo(FString::Printf(TEXT("[MMDPerf] physics %s WorldCreations=%llu SimulationCalls=%llu"), Phase, Builds, Steps));
+			Test.TestEqual(FString::Printf(TEXT("%s 不创建物理世界"), Phase), Builds, uint64(0));
+			Test.TestEqual(FString::Printf(TEXT("%s 不推进模拟"), Phase), Steps, uint64(0));
+		}
+	};
+
+	struct FStudioPreviewProbe
+	{
+		MMDStudioPhysics::FPreview Preview;
+		TWeakObjectPtr<USkeletalMeshComponent> Original, Copy;
+		TStrongObjectPtr<UMMDPhysicsProfile> Saved, Temporary;
+		FDelegateHandle FinalizedHandle;
+		FStudioPhysicsCounts Counts;
+		int32 Frame = 0, Finalized = 0;
+		float PausedTime = 0.f;
+
+		~FStudioPreviewProbe() { Stop(); }
+
+		void Stop()
+		{
+			if (Copy.IsValid()) Copy->UnregisterOnBoneTransformsFinalizedDelegate(FinalizedHandle);
+			Copy.Reset();
+			Preview.Stop();
+			if (Original.IsValid() && Temporary.IsValid() && Original->GetAssetUserData<UMMDPhysicsProfile>() == Temporary.Get())
+			{
+				Original->RemoveUserDataOfClass(UMMDPhysicsProfile::StaticClass());
+				if (Saved.IsValid()) Original->AddAssetUserData(Saved.Get());
+			}
+			Temporary.Reset();
+		}
+
+		bool Start(FAutomationTestBase& Test, const FString& Path)
+		{
+			MMDStudioPhysics::FTarget Target;
+			if (!Test.TestTrue(TEXT("试播测速需要选中带物理的角色"), Target.Resolve())) return false;
+			auto* Animation = LoadObject<UAnimSequence>(nullptr, *Path);
+			if (!Test.TestNotNull(TEXT("加载试播动作"), Animation)) return false;
+			Original = Target.Mesh;
+			Saved.Reset(Target.Mesh->GetAssetUserData<UMMDPhysicsProfile>());
+			if (!Saved.IsValid() && !Target.Mesh->GetAnimInstance())
+			{
+				const bool bOriginal = Target.Mesh->GetUpdateAnimationInEditor();
+				for (bool bTick : { false, true })
+				{
+					Target.Mesh->SetUpdateAnimationInEditor(bTick);
+					auto Apply = [&](const TCHAR* Mode, bool bExpected)
+					{
+						FJsonObject Args, Result;
+						FString Error;
+						if (!Mode) Args.SetBoolField(TEXT("show_bodies"), true);
+						else if (*Mode) Args.SetStringField(TEXT("mode"), Mode);
+						const TCHAR* Action = Mode && !*Mode ? TEXT("physics.restore") : TEXT("physics.configure");
+						Test.TestTrue(TEXT("修改工作台物理模式"), MMDStudio::Execute(Action, Args, Result, Error));
+						Test.TestEqual(TEXT("只有始终模拟额外开启编辑器更新"), Target.Mesh->GetUpdateAnimationInEditor(), bExpected);
+					};
+					Apply(nullptr, bTick);
+					const auto* Display = Target.Mesh->GetAssetUserData<UMMDPhysicsProfile>();
+					Test.TestTrue(TEXT("仅显示刚体不生成物理修订"), Display && !Display->Revision.IsValid());
+					Apply(TEXT("off"), bTick);
+					Apply(TEXT("always"), true);
+					Apply(TEXT("playback"), bTick);
+					Apply(TEXT("always"), true);
+					Apply(TEXT(""), bTick);
+				}
+				Target.Mesh->SetUpdateAnimationInEditor(bOriginal);
+				Test.AddInfo(TEXT("[MMDPerf] verified editor tick ownership"));
+			}
+			Temporary.Reset(NewObject<UMMDPhysicsProfile>(Target.Mesh, NAME_None, RF_Transient));
+			Temporary->Mesh = Target.Mesh->GetSkeletalMeshAsset();
+			Temporary->Mode = EMMDPhysicsMode::Playback;
+			Temporary->Revision = FGuid::NewGuid();
+			Target.Mesh->AddAssetUserData(Temporary.Get());
+			FString Error;
+			if (!Preview.Start(Animation, Error)) { Test.AddError(Error); return false; }
+			Copy = MMDStudioPhysics::DisplayMesh(Target.Mesh);
+			if (!Test.TestTrue(TEXT("试播创建独立副本"), Copy.IsValid() && Copy.Get() != Target.Mesh)) return false;
+			FinalizedHandle = Copy->RegisterOnBoneTransformsFinalizedDelegate(
+				FOnBoneTransformsFinalizedMultiCast::FDelegate::CreateLambda([this]() { ++Finalized; }));
+			Counts = FStudioPhysicsCounts();
+			return true;
+		}
+
+		void CheckRunning(FAutomationTestBase& Test, const TCHAR* Phase, bool bPlaying)
+		{
+			const uint64 Calls = FMMDPhysicsSimulator::SimulationCalls.Load() - Counts.Calls;
+			Test.AddInfo(FString::Printf(TEXT("[MMDPerf] preview %s finalized=%d SimulationCalls=%llu"), Phase, Finalized, Calls));
+			Test.TestTrue(FString::Printf(TEXT("%s 持续刷新姿势并推进模拟"), Phase), Preview.IsPlaying() == bPlaying && Finalized > 1 && Calls > 1);
+		}
+	};
+
 	struct FStudioPortraits
 	{
 		int32 Count = 0;
@@ -157,6 +259,9 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 	const auto Window = SNew(SWindow).Title(FText::FromString(TEXT("MMD Studio"))).AutoCenter(EAutoCenter::None)
 		.ScreenPosition(FVector2D(12,12)).ClientSize(FVector2D(420, 680)).MinHeight(680.f)[Panel];
 	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Window](){ FSlateApplication::Get().AddWindow(Window); }));
+	FString PhysicsPath;
+	const bool bVerifyPhysics = FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPerf"))
+		&& FParse::Value(FCommandLine::Get(), TEXT("MMDStudioPhysicsAnim="), PhysicsPath) && !PhysicsPath.IsEmpty();
 	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPerf")))
 	{
 		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
@@ -166,119 +271,100 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 		}, .5f));
 		struct FSample
 		{
+			FLevelEditorViewportClient* Client = nullptr;
 			int32 Frame = 0;
 			double Last = 0;
 			FRotator Rotation;
 			MMDStudio::FFrameStats Times;
-			bool bFixed = false, bOriginal = false;
+			FStudioPhysicsCounts Physics;
+			TSharedPtr<SButton> Measure;
+			bool bFixed = false;
 			void Restore()
 			{
-				if (!Frame) return;
-				if (auto Preview = MMDStudio::CurrentViewportPreview()) Preview->bLightweight = bOriginal;
-				if (auto* Client = GCurrentLevelEditingViewportClient)
-				{
-					Client->SetViewRotation(Rotation);
-					if (bFixed && Client->Viewport && Client->Viewport->AsSceneViewport()) Client->Viewport->AsSceneViewport()->SetFixedViewportSize(0, 0);
-					Client->Invalidate(false, false);
-				}
+				if (!Client || !GEditor || !GEditor->GetLevelViewportClients().Contains(Client)) return;
+				Client->SetViewRotation(Rotation);
+				if (bFixed && Client->Viewport && Client->Viewport->AsSceneViewport()) Client->Viewport->AsSceneViewport()->SetFixedViewportSize(0, 0);
+				Client->Invalidate(false, false);
 			}
 		};
-		const bool bCompare = FParse::Param(FCommandLine::Get(), TEXT("MMDStudio1080"));
-		if (bCompare)
+		const bool b1080 = FParse::Param(FCommandLine::Get(), TEXT("MMDStudio1080"));
+		const auto Sample = MakeShared<FSample>();
+		// 静止检查在原有转动预热之前完成，不计入视口帧间隔。
+		if (bVerifyPhysics) Sample->Frame = -60;
+		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Panel, Sample, b1080, bVerifyPhysics]()
 		{
-			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			auto* Client = GCurrentLevelEditingViewportClient;
+			if (!Client || !Client->Viewport || !Client->IsPerspective() || (Sample->Client && Sample->Client != Client))
+			{ AddError(TEXT("关卡视口不可用或已切换")); Sample->Restore(); return true; }
+			const int32 Frame = Sample->Frame++;
+			if (!Sample->Client)
 			{
-				const auto Measure = FindStudioButton(Panel, TEXT("MMDStudio.Measure"));
-				if (TestTrue(TEXT("从工作台启动十秒采样"), Measure.IsValid())) Measure->SimulateClick();
-			}));
-		}
-		for (int32 Pass = 0; Pass < (bCompare ? 3 : 1); ++Pass)
-		{
-			const auto Sample = MakeShared<FSample>();
-			ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Sample, Pass, bCompare]()
+				Sample->Client = Client;
+				Sample->Physics = FStudioPhysicsCounts();
+				Sample->Rotation = Client->GetViewRotation();
+				auto* Scene = Client->Viewport->AsSceneViewport();
+				if (b1080 && Scene && !Scene->HasFixedSize())
+				{
+					Scene->SetFixedViewportSize(1920, 1080);
+					Sample->bFixed = true;
+				}
+			}
+			if (Frame < 0) return false;
+			if (Frame == 0 && bVerifyPhysics)
 			{
-				auto* Client = GCurrentLevelEditingViewportClient;
-				auto Preview = MMDStudio::CurrentViewportPreview();
-				if (!Client || !Client->Viewport || !Client->IsPerspective() || !Preview)
-				{ AddError(TEXT("无可用视口")); Sample->Restore(); return true; }
-				const bool bLight = Pass == 1;
-				const int32 Frame = Sample->Frame++;
-				if (Frame == 0)
-				{
-					Sample->Rotation = Client->GetViewRotation();
-					Sample->bOriginal = Preview->bLightweight;
-					Preview->bLightweight = bLight;
-					auto* Scene = Client->Viewport->AsSceneViewport();
-					if (bCompare && Scene && !Scene->HasFixedSize())
-					{
-						Scene->SetFixedViewportSize(1920, 1080);
-						Sample->bFixed = true;
-					}
-				}
-				const double Now = FPlatformTime::Seconds();
-				if (Frame >= 120) Sample->Times.Record(Now - Sample->Last);
-				Sample->Last = Now;
-				FRotator View = Sample->Rotation;
-				View.Yaw += 6.0 * FMath::Sin(Frame * UE_DOUBLE_PI / 60.0);
-				Client->SetViewRotation(View);
-				Client->Invalidate(false, false);
-				if (Frame < 299) return false;
-				Client->SetViewRotation(Sample->Rotation);
-				TestEqual(TEXT("只在轻量档改动当前帧"), Preview->LastPreviewFrame + 1 >= GFrameCounter, bLight);
-				if (bLight) TestTrue(TEXT("轻量档限制内部像素数"), Preview->LastFraction > 0.f && Preview->LastFraction <= .667f);
-				if (bCompare) TestEqual(TEXT("1080p 关卡视口"), Client->Viewport->GetSizeXY(), FIntPoint(1920,1080));
-				if (const auto* Shadows = UMMDShadowMapSubsystem::Get()) AddInfo(FString::Printf(TEXT("[MMDPerf] cascades=%d"), Shadows->GetLastFrameActiveCascadePasses()));
-				const float Fraction = bLight ? Preview->LastFraction : (Client->IsPreviewingScreenPercentage() ? Client->GetPreviewScreenPercentage() * .01f : Client->GetDefaultPrimaryResolutionFractionTarget());
-				AddInfo(FString::Printf(TEXT("[MMDPerf] pass=%d viewport=%s fraction=%.3f %s"), Pass, *Client->Viewport->GetSizeXY().ToString(), Fraction, *Sample->Times.Report()));
-				if (bCompare && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClassicTest")))
-				{
-					// 读回仅限离屏测试且在采样结束后进行，工作台测速不等待 GPU。
-					const auto* Lights = UMMDAnimeLightDataSubsystem::Get();
-					auto* Target = Lights ? Lights->GetLightDataRenderTarget() : nullptr;
-					auto* Resource = Target ? Target->GameThread_GetRenderTargetResource() : nullptr;
-					TArray<FLinearColor> Metadata;
-					if (TestTrue(TEXT("读回经典材质光照元数据"), Resource && Resource->ReadLinearColorPixels(
-						Metadata, FReadSurfaceDataFlags(RCM_MinMax, CubeFace_MAX), FIntRect(18, 1, 19, 2)) && Metadata.Num() == 1))
-					{
-						TestEqual(TEXT("元数据有效"), Metadata[0].A, 1.f);
-						TestEqual(TEXT("仅轻量预览切换到低档 PCF"), Metadata[0].G, bLight ? 1.f : 0.f);
-						TestTrue(TEXT("不更改全局阴影设置"), Lights->GetShadowFilterQuality() == EMMDShadowFilterQuality::High);
-						AddInfo(FString::Printf(TEXT("[MMDPerf] lightData=%s"), *Metadata[0].ToString()));
-					}
-				}
-				if (Pass == 0)
-				{
-					AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
-					auto* Mesh = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
-					if (TestNotNull(TEXT("测速角色"), Mesh))
-					{
-						const double Begin = FPlatformTime::Seconds();
-						for (int32 Index = 0; Index < 200; ++Index) UMMDHeadBoneSubsystem::UpdateComponentHeadFrame(Mesh);
-						AddInfo(FString::Printf(TEXT("[MMDPerf] head=%.4f ms/update"), 5.0 * (FPlatformTime::Seconds() - Begin)));
-					}
-				}
-				FJsonObject Args, Result;
-				FString Error;
-				if (MMDStudio::Execute(TEXT("viewport.capture"), Args, Result, Error)) AddInfo(TEXT("[MMDPerf] ") + Result.GetStringField(TEXT("image")));
-				else AddError(Error);
-				Sample->Restore();
-				return true;
-			}, [this, Sample](){ Sample->Restore(); AddError(TEXT("视口采样超时")); return true; }, 90.f));
-		}
-		if (bCompare)
-		{
-			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Pages]() { Pages->SetActiveWidgetIndex(3); }));
-			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Pages]()
+				Sample->Physics.CheckIdle(*this, TEXT("idle"));
+				Sample->Physics = FStudioPhysicsCounts();
+			}
+			if (Frame == 119 && b1080)
 			{
-				if (const auto Preview = MMDStudio::CurrentViewportPreview())
+				Sample->Measure = FindStudioButton(Panel, TEXT("MMDStudio.Measure"));
+				if (TestTrue(TEXT("从工作台启动十秒采样"), Sample->Measure.IsValid())) Sample->Measure->SimulateClick();
+			}
+			const double Now = FPlatformTime::Seconds();
+			if (Frame >= 120 && Frame < 300) Sample->Times.Record(Now - Sample->Last);
+			Sample->Last = Now;
+			FRotator View = Sample->Rotation;
+			View.Yaw += 6.0 * FMath::Sin(Frame * UE_DOUBLE_PI / 60.0);
+			Client->SetViewRotation(View);
+			Client->Invalidate(false, false);
+			// 持续转动至两组采样都结束，避免把读回和截图的等待计入面板结果。
+			if (Frame < 299 || (Sample->Measure && !Sample->Measure->IsEnabled())) return false;
+			if (bVerifyPhysics) Sample->Physics.CheckIdle(*this, TEXT("orbit"));
+			Client->SetViewRotation(Sample->Rotation);
+			if (b1080) TestEqual(TEXT("1080p 关卡视口"), Client->Viewport->GetSizeXY(), FIntPoint(1920,1080));
+			if (const auto* Shadows = UMMDShadowMapSubsystem::Get()) AddInfo(FString::Printf(TEXT("[MMDPerf] cascades=%d"), Shadows->GetLastFrameActiveCascadePasses()));
+			const float Fraction = Client->IsPreviewingScreenPercentage() ? Client->GetPreviewScreenPercentage() * .01f : Client->GetDefaultPrimaryResolutionFractionTarget();
+			AddInfo(FString::Printf(TEXT("[MMDPerf] viewport=%s fraction=%.3f %s"), *Client->Viewport->GetSizeXY().ToString(), Fraction, *Sample->Times.Report()));
+			if (b1080 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClassicTest")))
+			{
+				const auto* Lights = UMMDAnimeLightDataSubsystem::Get();
+				auto* Target = Lights ? Lights->GetLightDataRenderTarget() : nullptr;
+				auto* Resource = Target ? Target->GameThread_GetRenderTargetResource() : nullptr;
+				TArray<FLinearColor> Metadata;
+				if (TestTrue(TEXT("读回经典材质光照元数据"), Resource && Resource->ReadLinearColorPixels(
+					Metadata, FReadSurfaceDataFlags(RCM_MinMax, CubeFace_MAX), FIntRect(18, 1, 19, 2)) && Metadata.Num() == 1))
 				{
-					TGuardValue<bool> Light(Preview->bLightweight, true);
-					if (auto* Client = GCurrentLevelEditingViewportClient)
-						TestFalse(TEXT("输出页跳过轻量预览"), Preview->IsActiveThisFrame_Internal(FSceneViewExtensionContext(Client->Viewport)));
+					TestEqual(TEXT("元数据有效"), Metadata[0].A, 1.f);
+					TestEqual(TEXT("工作台保留正常 PCF 质量"), Metadata[0].G, 0.f);
+					TestTrue(TEXT("不更改全局阴影设置"), Lights->GetShadowFilterQuality() == EMMDShadowFilterQuality::High);
+					AddInfo(FString::Printf(TEXT("[MMDPerf] lightData=%s"), *Metadata[0].ToString()));
 				}
-				Pages->SetActiveWidgetIndex(0);
-			}, .2f));
-		}
+			}
+			AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+			auto* Mesh = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+			if (TestNotNull(TEXT("测速角色"), Mesh))
+			{
+				const double Begin = FPlatformTime::Seconds();
+				for (int32 Index = 0; Index < 200; ++Index) UMMDHeadBoneSubsystem::UpdateComponentHeadFrame(Mesh);
+				AddInfo(FString::Printf(TEXT("[MMDPerf] head=%.4f ms/update"), 5.0 * (FPlatformTime::Seconds() - Begin)));
+			}
+			FJsonObject Args, Result;
+			FString Error;
+			if (MMDStudio::Execute(TEXT("viewport.capture"), Args, Result, Error)) AddInfo(TEXT("[MMDPerf] ") + Result.GetStringField(TEXT("image")));
+			else AddError(Error);
+			Sample->Restore();
+			return true;
+		}, [this, Sample](){ Sample->Restore(); AddError(TEXT("视口采样超时")); return true; }, 90.f));
 		if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCascadeTest")))
 		{
 			const auto Near = MakeShared<FVector>(FVector::ZeroVector);
@@ -408,6 +494,63 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 			}
 			Capture(Panel, FString::Printf(TEXT("page%d.png"), Index));
 		}, Index == 1 && !bPortraitTest && !bSphereTest ? 4.f : 1.f));
+		if (Index == 2 && bVerifyPhysics)
+		{
+			// 在物理页截图之后使用工作台的真实 ticker，暂停和模式切换各留三帧完成首次刷新。
+			const auto Probe = MakeShared<FStudioPreviewProbe>();
+			ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Probe, PhysicsPath]()
+			{
+				const int32 Frame = Probe->Frame++;
+				if (Frame == 0)
+				{
+					if (Probe->Start(*this, PhysicsPath)) return false;
+					Probe->Stop();
+					return true;
+				}
+				if (!Probe->Preview.IsActive() || !Probe->Copy.IsValid() || !Probe->Original.IsValid())
+				{
+					AddError(TEXT("试播意外中止"));
+					Probe->Stop();
+					return true;
+				}
+				if (Frame == 12)
+				{
+					Probe->CheckRunning(*this, TEXT("play"), true);
+					Probe->Preview.TogglePause();
+				}
+				if (Frame == 15 || Frame == 42)
+				{
+					Probe->PausedTime = Probe->Preview.Time();
+					Probe->Counts = FStudioPhysicsCounts();
+					Probe->Finalized = 0;
+				}
+				if (Frame == 27)
+				{
+					TestFalse(TEXT("试播已暂停"), Probe->Preview.IsPlaying());
+					TestEqual(TEXT("暂停时动作时间保持"), Probe->Preview.Time(), Probe->PausedTime);
+					TestEqual(TEXT("暂停后不重复刷新骨骼"), Probe->Finalized, 0);
+					Probe->Counts.CheckIdle(*this, TEXT("preview-paused"));
+					Probe->Preview.TogglePause();
+					Probe->Counts = FStudioPhysicsCounts();
+					Probe->Finalized = 0;
+				}
+				if (Frame == 39)
+				{
+					Probe->CheckRunning(*this, TEXT("resume"), true);
+					Probe->Preview.TogglePause();
+					Probe->Temporary->Mode = EMMDPhysicsMode::Always;
+					Probe->Temporary->Revision = FGuid::NewGuid();
+				}
+				if (Frame < 54) return false;
+				Probe->CheckRunning(*this, TEXT("always-paused"), false);
+				TestEqual(TEXT("始终模拟时动作仍暂停"), Probe->Preview.Time(), Probe->PausedTime);
+				Probe->Stop();
+				const auto* Owner = Probe->Original->GetOwner();
+				TestTrue(TEXT("试播结束恢复选中角色可见"), Owner && Owner->IsSelected() && !Owner->IsTemporarilyHiddenInEditor());
+				TestTrue(TEXT("试播结束恢复原物理配置"), Probe->Original->GetAssetUserData<UMMDPhysicsProfile>() == Probe->Saved.Get());
+				return true;
+			}, [this, Probe](){ Probe->Stop(); AddError(TEXT("物理试播超时")); return true; }, 30.f));
+		}
 		if (bPortraitTest)
 		{
 			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()

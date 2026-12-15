@@ -27,8 +27,12 @@ namespace MMDStudioPhysics
 		bool IsPlaying() const;
 	private:
 		bool Tick(float Delta);
-		void SyncProfile();
+		void SyncProfile(const UMMDPhysicsProfile* Profile);
+		void ObserveAnimation(UAnimSequence* Animation);
 		bool bCached = false;
+		bool bPoseDirty = true;
+		TWeakObjectPtr<UObject> AnimationModel;
+		FDelegateHandle ModelChanged;
 		TWeakObjectPtr<USkeletalMeshComponent> Original;
 		TStrongObjectPtr<USkeletalMeshComponent> Copy;
 		FGuid Revision;

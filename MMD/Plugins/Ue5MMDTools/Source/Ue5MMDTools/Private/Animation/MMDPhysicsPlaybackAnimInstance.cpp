@@ -23,14 +23,14 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 
 	virtual void PreUpdate(UAnimInstance* Instance, float DeltaSeconds) override
 	{
-		const auto* Settings = Instance->GetSkelMeshComponent() ? Instance->GetSkelMeshComponent()->GetAssetUserData<UMMDPhysicsProfile>() : nullptr;
-		if (Settings && Settings->Mesh != Instance->GetSkelMeshComponent()->GetSkeletalMeshAsset()) Settings = nullptr;
+		USkeletalMeshComponent* Component = Instance->GetSkelMeshComponent();
+		const auto* Settings = Component ? Component->GetAssetUserData<UMMDPhysicsProfile>() : nullptr;
+		if (Settings && Settings->Mesh != Component->GetSkeletalMeshAsset()) Settings = nullptr;
 		const bool bSimulatePaused = Settings && Settings->Mode == EMMDPhysicsMode::Always;
-		bHoldPausedPose = Settings && Settings->Mode == EMMDPhysicsMode::Playback && !IsPlaying();
+		const bool bHoldPausedPose = !IsPlaying() && (!Settings || Settings->Mode == EMMDPhysicsMode::Playback);
 		FAnimSingleNodeInstanceProxy::PreUpdate(Instance, IsPlaying() || bSimulatePaused ? DeltaSeconds : 0.0f);
 		UMMDPhysicsPlaybackAnimInstance* Playback = CastChecked<UMMDPhysicsPlaybackAnimInstance>(Instance);
 		AnimationLength = Playback->GetLength();
-		USkeletalMeshComponent* Component = Playback->GetSkelMeshComponent();
 		if (Component && Playback->PhysicsSourceMesh != Component->GetSkeletalMeshAsset())
 		{
 			// 更换网格后不得继续套用旧骨架的刚体，下一次播放从新模型重新取配置。
@@ -42,24 +42,23 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		if (Revision != Playback->PhysicsRevision || bPendingReset)
 		{
 			ResetNode();
-			PhysicsNode.RigidBodySaveDataArray = Playback->Rigids;
-			PhysicsNode.JointSaveDataArray = Playback->Joints;
-			bPhysicsEnabled = Playback->bEnablePhysics;
 			Revision = Playback->PhysicsRevision;
 		}
-		// 初始化需要读取组件和参考骨架，仅在游戏线程的 PreUpdate 执行。
-		if (bPhysicsEnabled && !PhysicsNode.RigidBodySaveDataArray.IsEmpty() && !bNodeInitialized)
+		// 只在 PreUpdate 借用播放器数据，工作线程仅访问模拟器及已缓存的姿态。
+		if (!Playback->bEnablePhysics || Playback->Rigids.IsEmpty()) return;
+		PhysicsNode.PreparePhysics(Component, Settings, Playback->Rigids, Playback->Joints,
+			Settings ? Settings->ShouldSimulate(IsPlaying()) : IsPlaying(), bHoldPausedPose);
+		if (!PhysicsNode.bIsInitialized)
 		{
-			PhysicsNode.Initialize_AnyThread(FAnimationInitializeContext(this));
-			bNodeInitialized = PhysicsNode.bIsInitialized;
+			LastPhysicsTransforms.Reset();
+			bHasPreviousTime = false;
 		}
-		if (bNodeInitialized) PhysicsNode.PreUpdate(Instance);
 	}
 
 	virtual bool Evaluate(FPoseContext& Output) override
 	{
 		const bool bEvaluated = FAnimSingleNodeInstanceProxy::Evaluate(Output);
-		if (!bEvaluated || !bPhysicsEnabled || PhysicsNode.RigidBodySaveDataArray.IsEmpty()
+		if (!bEvaluated || !PhysicsNode.bIsInitialized
 			|| Output.Pose.GetNumBones() == 0)
 		{
 			return bEvaluated;
@@ -79,7 +78,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		}
 		PreviousTime = PlaybackTime;
 		bHasPreviousTime = true;
-		if (!bNodeInitialized || (!PhysicsNode.ShouldEvaluateProfile() && (!bHoldPausedPose || LastPhysicsTransforms.IsEmpty())))
+		if (!PhysicsNode.ShouldEvaluateProfile() && LastPhysicsTransforms.IsEmpty())
 		{
 			return bEvaluated;
 		}
@@ -91,11 +90,10 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		FComponentSpacePoseContext ComponentPose(this);
 		ComponentPose.Pose.InitPose(Output.Pose);
 		// 暂停保留最后的物理姿态，避免每帧继续推进 Bullet 或突然回到参考姿态。
-		if (IsPlaying() || PhysicsNode.IsAlwaysProfile() || LastPhysicsTransforms.IsEmpty())
+		if (PhysicsNode.ShouldEvaluateProfile())
 		{
 			LastPhysicsTransforms.Reset();
 			PhysicsNode.EvaluateSkeletalControl_AnyThread(ComponentPose, LastPhysicsTransforms);
-			LastPhysicsTransforms.Sort(FCompareBoneTransformIndex());
 		}
 		if (!LastPhysicsTransforms.IsEmpty())
 		{
@@ -108,7 +106,6 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 	void ResetNode()
 	{
 		PhysicsNode = FAGN_MMDSkeletalControl();
-		bNodeInitialized = false;
 		bPendingReset = false;
 		LastPhysicsTransforms.Reset();
 		bHasPreviousTime = false;
@@ -118,9 +115,6 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 	FAGN_MMDSkeletalControl PhysicsNode;
 	TArray<FBoneTransform> LastPhysicsTransforms;
 	uint32 Revision = 0;
-	bool bPhysicsEnabled = true;
-	bool bHoldPausedPose = false;
-	bool bNodeInitialized = false;
 	bool bPendingReset = false;
 	bool bHasPreviousTime = false;
 	float PreviousTime = 0.0f;
@@ -289,5 +283,5 @@ void UMMDPhysicsPlaybackAnimInstance::NativePostEvaluateAnimation()
 {
 	Super::NativePostEvaluateAnimation();
 	const FMMDPhysicsPlaybackProxy& Proxy = GetProxyOnGameThread<FMMDPhysicsPlaybackProxy>();
-	bPhysicsInitialized = Proxy.bNodeInitialized && !Proxy.bPendingReset;
+	bPhysicsInitialized = Proxy.PhysicsNode.bIsInitialized && !Proxy.bPendingReset;
 }

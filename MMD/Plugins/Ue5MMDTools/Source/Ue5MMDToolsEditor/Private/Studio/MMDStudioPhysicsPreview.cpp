@@ -1,6 +1,7 @@
 #include "Studio/MMDStudioPhysicsInternal.h"
 #include "Studio/MMDStudioService.h"
 #include "Animation/AnimSequence.h"
+#include "Animation/AnimData/IAnimationDataModel.h"
 #include "Animation/MMDPhysicsPlaybackAnimInstance.h"
 #include "Editor.h"
 #include "Engine/SkeletalMesh.h"
@@ -82,7 +83,8 @@ bool FPreview::Start(UAnimSequence* Animation, FString& Error, bool bUseCache)
 	Original = Target.Mesh;
 	PreviewOriginal = Original;
 	PreviewCopy = Copy.Get();
-	SyncProfile();
+	bPoseDirty = true;
+	SyncProfile(Target.Profile);
 	Target.Mesh->GetOwner()->SetIsTemporarilyHiddenInEditor(true);
 	WorldCleanup = FWorldDelegates::OnWorldCleanup.AddLambda([this](UWorld* World,bool,bool){ if (Copy.IsValid() && Copy->GetWorld()==World) Stop(); });
 	BeginPlay = FEditorDelegates::PreBeginPIE.AddLambda([this](bool){ Stop(); });
@@ -90,13 +92,13 @@ bool FPreview::Start(UAnimSequence* Animation, FString& Error, bool bUseCache)
 	return true;
 }
 
-void FPreview::SyncProfile()
+void FPreview::SyncProfile(const UMMDPhysicsProfile* Profile)
 {
 	if (bCached) return;
-	const auto* Profile = Original->GetAssetUserData<UMMDPhysicsProfile>();
-	const FGuid Current = Profile && Profile->Mesh == Original->GetSkeletalMeshAsset() ? Profile->Revision : FGuid();
+	const FGuid Current = Profile ? Profile->Revision : FGuid();
 	if (Revision == Current) return;
 	Revision = Current;
+	bPoseDirty = true;
 	Copy->RemoveUserDataOfClass(UMMDPhysicsProfile::StaticClass());
 	if (Current.IsValid())
 	{
@@ -104,6 +106,19 @@ void FPreview::SyncProfile()
 		Copy->AddAssetUserData(DuplicateObject<UMMDPhysicsProfile>(Profile, Copy.Get(), Name));
 	}
 	if (auto* Player = Cast<UMMDPhysicsPlaybackAnimInstance>(Copy->GetAnimInstance())) Player->ResetPhysics();
+}
+
+void FPreview::ObserveAnimation(UAnimSequence* Animation)
+{
+	// 暂停期间修改关键帧或替换数据模型时，重新求值一次。
+	UObject* Model = Animation ? Animation->GetDataModelInterface().GetObject() : nullptr;
+	if (AnimationModel.Get() == Model && !AnimationModel.IsStale()) return;
+	if (auto* Old = Cast<IAnimationDataModel>(AnimationModel.Get())) Old->GetModifiedEvent().Remove(ModelChanged);
+	ModelChanged.Reset();
+	AnimationModel = Model;
+	bPoseDirty = true;
+	if (auto* Data = Cast<IAnimationDataModel>(Model))
+		ModelChanged = Data->GetModifiedEvent().AddLambda([this](const auto&, auto*, const auto&){ bPoseDirty = true; });
 }
 
 bool FPreview::Tick(float Delta)
@@ -117,11 +132,23 @@ bool FPreview::Tick(float Delta)
 		Stop();
 		return false;
 	}
-	SyncProfile();
-	Copy->SetWorldTransform(Target.Mesh->GetComponentTransform());
+	SyncProfile(Target.Profile);
+	const FTransform& ToWorld = Target.Mesh->GetComponentTransform();
+	if (!Copy->GetComponentTransform().Equals(ToWorld, 0.))
+	{
+		Copy->SetWorldTransform(ToWorld);
+		bPoseDirty = true;
+	}
+	const bool bAlways = !bCached && Target.Profile && Target.Profile->Mode == EMMDPhysicsMode::Always;
+	if (!bAlways && !IsPlaying())
+	{
+		auto* Player = Cast<UMMDPhysicsPlaybackAnimInstance>(Copy->GetAnimInstance());
+		ObserveAnimation(Player ? Cast<UAnimSequence>(Player->GetCurrentAsset()) : nullptr);
+		if (!bPoseDirty && Copy->bRequiredBonesUpToDate) return true;
+	}
+	bPoseDirty = false;
 	Copy->TickAnimation(FMath::Min(Delta,1.f/15.f),false);
 	Copy->RefreshBoneTransforms();
-	Copy->MarkRenderDynamicDataDirty();
 	return true;
 }
 
@@ -158,11 +185,13 @@ void FPreview::SeekCache(float Seconds)
 	{
 		Player->SetPlaying(false);
 		Player->SeekMMDAnimation(Seconds, false);
+		bPoseDirty = true;
 	}
 }
 
 void FPreview::Stop()
 {
+	ObserveAnimation(nullptr);
 	if (TickHandle.IsValid()) FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
 	TickHandle.Reset();
 	FWorldDelegates::OnWorldCleanup.Remove(WorldCleanup);

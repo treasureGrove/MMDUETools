@@ -172,12 +172,14 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	for (const TCHAR* Key : {TEXT("floor"),TEXT("show_bodies"),TEXT("show_joints"),TEXT("revert")})
 		if (Args.HasField(Key) && !Args.HasTypedField<EJson::Boolean>(Key)) return Fail(TEXT("开关参数须为布尔值。"));
 	const FScopedTransaction Transaction(NSLOCTEXT("MMDStudioPhysics","Edit","修改 MMD 物理"));
-	const bool bResetSimulation = !T.Profile || Action != TEXT("physics.configure") || Args.HasField(TEXT("mode"))
+	const bool bResetSimulation = Action != TEXT("physics.configure") || Args.HasField(TEXT("mode"))
 		|| Args.HasField(TEXT("gravity")) || Args.HasField(TEXT("floor"));
 	T.Mesh->Modify();
+	const bool bWasAlways = T.Profile && T.Profile->Mode == EMMDPhysicsMode::Always;
+	const bool bReleaseTick = bWasAlways && !T.Profile->bOriginalEditorTick
+		&& !Cast<UMMDPhysicsPlaybackAnimInstance>(T.Mesh->GetAnimInstance());
 	if (Action == TEXT("physics.restore"))
 	{
-		if (T.Profile) T.Mesh->SetUpdateAnimationInEditor(T.Profile->bOriginalEditorTick);
 		T.Mesh->RemoveUserDataOfClass(UMMDPhysicsProfile::StaticClass());
 		T.Profile = nullptr;
 	}
@@ -203,8 +205,14 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 		Args.TryGetBoolField(TEXT("revert"),bRevert);
 		if (bBody) { P.SelectedBody = Index; if (bRevert) P.RigidOverrides.Remove(Index); else P.RigidOverrides.Add(Index,Body); }
 		if (bJoint) { P.SelectedJoint = Index; if (bRevert) P.JointOverrides.Remove(Index); else P.JointOverrides.Add(Index,Joint); }
-		T.Mesh->SetUpdateAnimationInEditor(true);
+		// 辅助线和参数编辑不接管组件更新。只在进出始终模拟时改变额外的编辑器驱动。
+		if (!bWasAlways && P.Mode == EMMDPhysicsMode::Always)
+		{
+			P.bOriginalEditorTick = T.Mesh->GetUpdateAnimationInEditor();
+			if (!P.bOriginalEditorTick) T.Mesh->SetUpdateAnimationInEditor(true);
+		}
 	}
+	if (bReleaseTick && (!T.Profile || T.Profile->Mode != EMMDPhysicsMode::Always)) T.Mesh->SetUpdateAnimationInEditor(false);
 	if (bResetSimulation)
 		if (auto* Instance = Cast<UMMDPhysicsPlaybackAnimInstance>(T.Mesh->GetAnimInstance())) Instance->ResetPhysics();
 	GEditor->RedrawLevelEditingViewports(true);

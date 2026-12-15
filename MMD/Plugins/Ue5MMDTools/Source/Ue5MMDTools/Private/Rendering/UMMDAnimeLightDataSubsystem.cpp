@@ -186,7 +186,7 @@ void UMMDAnimeLightDataSubsystem::AutoSetupLightDataRT()
 }
 
 void UMMDAnimeLightDataSubsystem::CollectLightsForFrame(UWorld* InWorld, const FVector* InCameraPosition,
-	TOptional<bool> NeedsLegacy, bool bLightweight)
+	TOptional<bool> NeedsLegacy)
 {
 	if (!bAutoSetupDone)
 	{
@@ -242,8 +242,7 @@ void UMMDAnimeLightDataSubsystem::CollectLightsForFrame(UWorld* InWorld, const F
 	{
 		if (Data[i * 4].W >= 0.5f && Data[i * 4 + 1].W > 0.0f) { LightSpan = i + 1; }
 	}
-	const auto Quality = bLightweight ? EMMDShadowFilterQuality::Low : ShadowFilterQuality;
-	Data[MaxLights * 4 + 18] = FVector4f(static_cast<float>(LightSpan), static_cast<float>(Quality), 0.0f, 1.0f);
+	Data[MaxLights * 4 + 18] = FVector4f(static_cast<float>(LightSpan), static_cast<float>(ShadowFilterQuality), 0.0f, 1.0f);
 
 	// SetupView 在场景渲染提交前推到渲染线程；PreRenderViewFamily 随后在同帧写 RT。
 	TArray<FVector4f> DataCopy = MoveTemp(Data);

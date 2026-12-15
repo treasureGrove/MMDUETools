@@ -6,7 +6,9 @@
 
 2026-12-14 新增[工作台使用与验证](Plugins/Ue5MMDTools/Docs/MMD_STUDIO_WORKBENCH.md)。编辑器实现位于 `Source/Ue5MMDToolsEditor/Private/Studio/`，场景、材质、物理、输出四页与本机 CLI / MCP 共用关卡操作。运行时物理覆盖在 `UMMDPhysicsProfile` 上，保留 PMX 原数据。工作台使用 UE 方向光、CineCamera、Sequencer 和 MRQ，未变更原生 shader 协议。材质槽换父材质不包含专用风格整套 Profile 与 Face 绑定。旧角色工坊与离线导入仍保留。
 
-2026-12-15 [轻量预览与测速](Plugins/Ue5MMDTools/Docs/MMD_STUDIO_WORKBENCH.md#轻量预览与测速) 使用当前关卡视口的 FSceneViewExtension。仅在编辑器前台工作页按视图族调整渲染比例与效果，经典材质复用 LightDataRT 已有的阴影质量字段。输出页和 MRQ 不使用该预览设置。测试注意区分视口尺寸、内部渲染比例、GPU 计时和编辑器帧间隔。
+2026-12-15 [关卡视口与测速](Plugins/Ue5MMDTools/Docs/MMD_STUDIO_WORKBENCH.md#关卡视口与测速) 沿用当前 UE 画质。仅测速期间创建只读视图扩展。工作台不按显存修改内部渲染比例、光追、后期或经典阴影过滤。区分视口尺寸、UE 内部比例、GPU 计时和编辑器帧间隔。
+
+MMD 物理在游戏线程按有效配置创建 Bullet 世界，动画节点与单动画播放器共用初始化，组件空间烘焙与实时播放共用刚体同步逻辑。保留 PMX 刚体顺序、模式 2 平移锁定和原模拟步长。修改时对照[真实角色测试](Plugins/Ue5MMDTools/Docs/Screenshots/2026-12-15-studio-physics/README.md)的骨骼校验和、建世界与推进次数。
 
 # AI Model Routing
 

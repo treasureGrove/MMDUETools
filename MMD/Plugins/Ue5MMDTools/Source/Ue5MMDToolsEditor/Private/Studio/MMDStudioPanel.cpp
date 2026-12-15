@@ -1,6 +1,5 @@
 #include "Studio/MMDStudioService.h"
 #include "Studio/MMDStudioViewport.h"
-#include "LevelEditorViewport.h"
 #include "Studio/MMDStudioFileDrop.h"
 #include "Studio/MMDStudioMaterials.h"
 #include "Studio/MMDStudioPhysics.h"
@@ -30,9 +29,6 @@ namespace MMDStudio
 // 关卡视口按前台工作页响应鼠标，未打开工作台时继续使用原拾取行为。
 static TWeakPtr<SWidgetSwitcher> ActivePages;
 static TWeakPtr<SDockTab> OwnerTab;
-static TWeakPtr<FStudioViewport> ActivePreview;
-
-TSharedPtr<FStudioViewport> CurrentViewportPreview() { return ActivePreview.Pin(); }
 
 EPage VisiblePage()
 {
@@ -56,8 +52,6 @@ public:
 		{
 			OwnerTab = Args._Owner;
 			ActivePages = Pages;
-			Preview = FSceneViewExtensions::NewExtension<FStudioViewport>();
-			ActivePreview = Preview;
 		}
 		const auto AddPage = [&](const FText& Title, TSharedRef<SWidget> Page)
 		{
@@ -76,41 +70,35 @@ public:
 		ChildSlot[SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(9,9,9,12)[Tabs]
 			+ SVerticalBox::Slot().FillHeight(1)[Pages]
-			+ SVerticalBox::Slot().AutoHeight().Padding(10,4)
+			+ SVerticalBox::Slot().AutoHeight().Padding(10,6)
 			[SNew(SHorizontalBox)
-				.Visibility_Lambda([] {return VisiblePage() == EPage::Output ? EVisibility::Collapsed : EVisibility::Visible;})
-				+ SHorizontalBox::Slot().FillWidth(1)
-				[SNew(SCheckBox).Tag(TEXT("MMDStudio.Lightweight"))
-					.IsChecked_Lambda([this]{ return Preview && Preview->bLightweight ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-					.OnCheckStateChanged_Lambda([this](ECheckBoxState State){
-						if (Preview) Preview->bLightweight = State == ECheckBoxState::Checked;
-						if (GCurrentLevelEditingViewportClient) GCurrentLevelEditingViewportClient->Invalidate(false, false);
-					})
-					.ToolTipText(FText::FromString(TEXT("仅当前关卡的光照透视视口。降低大视口内部分辨率和经典阴影采样，暂停 Lumen、光追、体积雾、景深和运动模糊。切到输出页恢复。")))
-					[SNew(STextBlock).Text(NSLOCTEXT("MMDStudio","Lightweight","轻量预览"))]]
-				+ SHorizontalBox::Slot().AutoWidth()
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+				[SNew(SCheckBox).IsChecked_Lambda([]{return IsListening() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;})
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState State){ if (!Listen(State == ECheckBoxState::Checked)) SetStatus(TEXT("无法在 Saved 下创建会话。")); })
+					.ToolTipText(FText::FromString(TEXT("允许能写入此工程 Saved 的本机 CLI / MCP 修改关卡和制作资产。关闭开关或退出编辑器后停止。")))
+					[SNew(STextBlock).AutoWrapText(true).Text(NSLOCTEXT("MMDStudio","EnableLive","允许本机 AI 编辑  ·  CLI / MCP"))]]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6,0,0,0)
 				[SNew(SButton).Tag(TEXT("MMDStudio.Measure"))
+					.Visibility_Lambda([] {return VisiblePage() == EPage::Output ? EVisibility::Collapsed : EVisibility::Visible;})
+					.IsEnabled_Lambda([this]{ return !Measurement; })
 					.ToolTipText(FText::FromString(TEXT("点击后持续转动光照透视视口 10 秒，可同时换材质。95% 的帧间隔在所示时间以内，越低越好。详见输出日志 [MMDPerf]。")))
 					.Text_Lambda([this]{ return FText::FromString(MeasureLabel); })
 					.OnClicked_Lambda([this]{
-						if (Preview) Preview->StartMeasurement();
+						Measurement = FSceneViewExtensions::NewExtension<FStudioViewportMeasurement>();
 						MeasureLabel = TEXT("采样中…");
+						RegisterActiveTimer(FStudioViewportMeasurement::Duration, FWidgetActiveTimerDelegate::CreateSP(this, &SStudioPanel::FinishMeasurement));
 						return FReply::Handled();
-					})]]
-			+ SVerticalBox::Slot().AutoHeight().Padding(10,6)
-			[SNew(SCheckBox).IsChecked_Lambda([]{return IsListening() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;})
-				.OnCheckStateChanged_Lambda([this](ECheckBoxState State){ if (!Listen(State == ECheckBoxState::Checked)) SetStatus(TEXT("无法在 Saved 下创建会话。")); })
-				.ToolTipText(FText::FromString(TEXT("允许能写入此工程 Saved 的本机 CLI / MCP 修改关卡和制作资产。关闭开关或退出编辑器后停止。")))
-				[SNew(STextBlock).Text(NSLOCTEXT("MMDStudio","EnableLive","允许本机 AI 编辑  ·  CLI / MCP"))]]];
+					})]]];
 	}
 
 private:
-	TSharedPtr<FStudioViewport> Preview;
+	TSharedPtr<FStudioViewportMeasurement> Measurement;
 	FString MeasureLabel = TEXT("测帧耗时");
-	virtual void Tick(const FGeometry& Geometry, double Time, float DeltaTime) override
+	EActiveTimerReturnType FinishMeasurement(double, float)
 	{
-		SCompoundWidget::Tick(Geometry, Time, DeltaTime);
-		if (Preview) Preview->FinishMeasurement(MeasureLabel);
+		MeasureLabel = Measurement->Report();
+		Measurement.Reset();
+		return EActiveTimerReturnType::Stop;
 	}
 
 	TSharedPtr<STextBlock> Status;
