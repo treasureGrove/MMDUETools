@@ -308,7 +308,7 @@ class SPhysicsPanel final : public SCompoundWidget
 				const int32 I = ReadTarget(Target) ? SelectedIndex(Target, false) : INDEX_NONE;
 				if (I == INDEX_NONE) return FText::GetEmpty();
 				const int32 Type = Target.Body(I).ShapeType;
-				return FText::FromString(Type == 0 ? TEXT("球体 · X 为半径") : Type == 1 ? TEXT("盒体 · 三轴尺寸") : TEXT("胶囊 · X 为半径，Y 为柱高"));
+				return FText::FromString(Type == 0 ? TEXT("球体 · X 为半径") : Type == 1 ? TEXT("盒体 · X、Y、Z 为各轴半长") : TEXT("胶囊 · X 为半径，Y 为柱高"));
 			})];
 		}
 		Rows.AddSlot().AutoHeight().Padding(0, 4)[SNew(SButton)

@@ -8,6 +8,7 @@
 
 ## 当前维护说明
 
+- [MMD 默认物理对照、插件回归与待验证项](MMD_PHYSICS_REFERENCE.md)
 - [关卡视口与测速](MMD_STUDIO_WORKBENCH.md#关卡视口与测速)、[物理开销与 1080p 转视口实测](Screenshots/2026-12-15-studio-physics/README.md)（2026-12-15）
 - [工作台材质库与预设恢复](MMD_STUDIO_WORKBENCH.md#材质)、[物理](MMD_STUDIO_WORKBENCH.md#物理)、[输出](MMD_STUDIO_WORKBENCH.md#输出)
 - [经典角色近景和换材质性能实测](Screenshots/2026-12-15-studio-performance/README.md)（2026-12-15）

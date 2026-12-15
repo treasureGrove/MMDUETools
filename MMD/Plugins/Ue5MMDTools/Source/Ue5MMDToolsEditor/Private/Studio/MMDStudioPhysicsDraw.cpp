@@ -62,7 +62,7 @@ void Draw(FPrimitiveDrawInterface* PDI)
 		if (PDI->IsHitTesting()) PDI->SetHitProxy(new HMMDStudioPhysicsHandle(I,false));
 		if (B.ShapeType==1)
 		{
-			const FVector Extent = FVector(B.ShapeSize.X,B.ShapeSize.Z,B.ShapeSize.Y)*4.;
+			const FVector Extent = FVector(B.ShapeSize.X,B.ShapeSize.Z,B.ShapeSize.Y)*8.;
 			DrawWireBox(PDI,Shape.ToMatrixNoScale(),FBox(-Extent,Extent),Color,SDPG_Foreground,Width);
 		}
 		else if (B.ShapeType==2)

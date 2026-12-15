@@ -40,20 +40,11 @@ static FORCEINLINE btTransform UEToBullet(const FTransform& UE, float UnitScale 
 }
 FTransform FMMDPhysicsSimulator::ModelTransform(const FVector& Position, const FVector& Rotation)
 {
-    // PMX Position → UE
-    FVector UEPos = FVector(
-        Position.X,
-        -Position.Z,
-        Position.Y
-    )*UNIT_SCALE;
-
-    const FRotator Rot(
-        FMath::RadiansToDegrees(Rotation.X),
-        FMath::RadiansToDegrees(Rotation.Z),
-        FMath::RadiansToDegrees(-Rotation.Y)
-    );
-
-    return FTransform(Rot.Quaternion(), UEPos);
+    // PMX 弧度按 Ry * Rx * Rz 合成后再换轴，和导入的骨骼四元数一致。
+    btQuaternion Q;
+    Q.setEuler(Rotation.Y, Rotation.X, Rotation.Z);
+    const FQuat Orientation(Q.x(), -Q.z(), Q.y(), Q.w());
+    return FTransform(Orientation.GetNormalized(), FVector(Position.X, -Position.Z, Position.Y) * UNIT_SCALE);
 }
 static btCollisionShape* CreateCollisionShape(const FMMDPhysicsRigidBodyData& Rigid)
 {
@@ -67,15 +58,9 @@ static btCollisionShape* CreateCollisionShape(const FMMDPhysicsRigidBodyData& Ri
 
     case 1: // Box
     {
-        // PMX Size = full width/height/depth
-        // Bullet box expects half-extents !
-        const btVector3 HalfExtents(
-            (Rigid.ShapeSize.X * 0.5f* MMD_SCALE),
-            (Rigid.ShapeSize.Y * 0.5f* MMD_SCALE),
-            (Rigid.ShapeSize.Z * 0.5f* MMD_SCALE)
-        );
-
-        return new btBoxShape(HalfExtents);
+        // PMX 盒体保存三轴半长，btBoxShape 也接收半长。
+        return new btBoxShape(btVector3(Rigid.ShapeSize.X * MMD_SCALE,
+            Rigid.ShapeSize.Y * MMD_SCALE, Rigid.ShapeSize.Z * MMD_SCALE));
     }
 
     case 2: // Capsule
@@ -137,7 +122,7 @@ void FMMDPhysicsSimulator::ConfigureEnvironment(float Gravity, bool bFloor)
     DynamicsWorld->setGravity(btVector3(0.f, -Gravity, 0.f));
     if (bFloor && !FloorBody)
     {
-        // 世界坐标 Z=0，沿用 MMM 的第 16 碰撞组。
+        // 工作台可选地面位于世界 Z=0，使用第 16 碰撞组。
         FloorShape = new btStaticPlaneShape(btVector3(0, 1, 0), 0.f);
         FloorBody = new btRigidBody(0.f, nullptr, FloorShape);
         DynamicsWorld->addRigidBody(FloorBody, 1 << 15, 0xffff);
@@ -259,8 +244,8 @@ void FMMDPhysicsSimulator::InitializeRigidBody(const TArray<FMMDPhysicsRigidBody
         if (!bKinematic) FMMDMotionState(RigidWS).getWorldTransform(CI.m_startWorldTransform);
         CI.m_friction = Rigid.Friction;
         CI.m_restitution = Rigid.Restitution;
-        CI.m_linearDamping = FMath::Clamp(Rigid.LinearDamping, 0.f, 0.99f);
-        CI.m_angularDamping = FMath::Clamp(Rigid.AngularDamping, 0.f, 0.99f);
+        CI.m_linearDamping = FMath::Clamp(Rigid.LinearDamping, 0.f, 1.f);
+        CI.m_angularDamping = FMath::Clamp(Rigid.AngularDamping, 0.f, 1.f);
         NewRigidBody.Body = new btRigidBody(CI);
         if (bKinematic)
             NewRigidBody.Body->setCollisionFlags(NewRigidBody.Body->getCollisionFlags() | btCollisionObject::CF_KINEMATIC_OBJECT);

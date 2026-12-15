@@ -109,6 +109,173 @@ bool FMMDStudioPhysicsFloorTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("关闭地面后继续下落"), Advance() < 0.);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsAxesTest, "Ue5MMDTools.Studio.Physics.PMXAxes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsAxesTest::RunTest(const FString&)
+{
+	// 用独立的轴向样例检查刚体和关节共用的模型空间变换。PMX 的 X、Y、Z 对应 UE 的 X、Z、-Y。
+	const FVector X(1,0,0), Y(0,0,1), Z(0,-1,0);
+	const auto Transform = [](const FVector& Angles)
+	{
+		return FMMDPhysicsSimulator::ModelTransform(FVector(1,2,3), Angles * UE_HALF_PI);
+	};
+	TestTrue(TEXT("位置按每单位 8 cm 换轴"), Transform(FVector::ZeroVector).GetLocation().Equals(FVector(8,-24,16), 1.e-5));
+	TestTrue(TEXT("绕 PMX X 正转 90 度将 Y 转向 Z"), Transform({1,0,0}).TransformVector(Y).Equals(Z, 1.e-5));
+	TestTrue(TEXT("绕 PMX Y 正转 90 度将 Z 转向 X"), Transform({0,1,0}).TransformVector(Z).Equals(X, 1.e-5));
+	TestTrue(TEXT("绕 PMX Z 正转 90 度将 X 转向 Y"), Transform({0,0,1}).TransformVector(X).Equals(Y, 1.e-5));
+	TestTrue(TEXT("先绕 Z 再绕 X 和 Y"), Transform({1,1,1}).TransformVector(X).Equals(X, 1.e-5));
+	// MMD 9.32 随包 PMD 的斜向胶囊，比较局部 -Y 和骨骼首尾方向，不依赖引擎欧拉转换。
+	const FTransform Capsule = FMMDPhysicsSimulator::ModelTransform(FVector::ZeroVector, FVector(0.6571392, -0.3224339, -0.5004801));
+	const FVector BoneDirection = FVector(-0.3423074484, 0.7923342213, -0.8334503174).GetSafeNormal();
+	TestTrue(TEXT("随包胶囊与骨段同向"), Capsule.TransformVector(-Y).Equals(BoneDirection, 1.e-5));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsContactsTest, "Ue5MMDTools.Studio.Physics.PMXContacts",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsContactsTest::RunTest(const FString&)
+{
+	// 模式 0 支撑体固定在原点。模式 1 小球落稳后的球心高度等于支撑面高度加半径。
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsRigidBodyData Support;
+	Support.ShapeType = 1;
+	Support.ShapeSize = FVector(4,2,3);
+	Support.RelatedBoneIndex = 0;
+	Support.CollisionGroup = 15;
+	Support.CollisionMask = 1 << 3;
+	FMMDPhysicsRigidBodyData Ball;
+	Ball.ShapeSize.X = 1.;
+	Ball.Mass = 1.f;
+	Ball.RelatedBoneIndex = 1;
+	Ball.PhysicsMode = 1;
+	Ball.CollisionGroup = 3;
+	Ball.CollisionMask = 1 << 15;
+	auto Drop = [&]()
+	{
+		FMMDPhysicsSimulator Simulator;
+		if (!TestTrue(TEXT("初始化支撑体和小球"), Simulator.InitializeFromPMX({Support, Ball}, {}, Component))) return 0.;
+		Simulator.ConfigureEnvironment(9.8f, false);
+		TArray<FTransform> Pose{FTransform::Identity, FTransform::Identity, FTransform(FVector(0,0,100))};
+		for (int32 I = 0; I < 120; ++I)
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 60.f);
+		TestTrue(TEXT("跟随骨骼的支撑体不写回"), Pose[1].Equals(FTransform::Identity));
+		return Pose[2].GetLocation().Z;
+	};
+	TestEqual(TEXT("盒体半高 2 加球半径 1"), Drop(), 24., 0.1);
+	Support.ShapeRotation.X = UE_HALF_PI;
+	TestEqual(TEXT("绕 X 转 90 度后取盒体 Z 半长"), Drop(), 32., 0.1);
+	Support.ShapeRotation = FVector(0,0,UE_HALF_PI);
+	TestEqual(TEXT("绕 Z 转 90 度后取盒体 X 半长"), Drop(), 40., 0.1);
+	Ball.CollisionMask = 0;
+	TestTrue(TEXT("小球排除支撑体时穿过"), Drop() < 0.);
+	Ball.CollisionMask = 1 << 15;
+	Support.CollisionMask = 0;
+	TestTrue(TEXT("支撑体排除小球时也穿过"), Drop() < 0.);
+	Support.CollisionMask = 1 << 3;
+	Support.ShapeType = 2;
+	Support.ShapeRotation = FVector::ZeroVector;
+	Support.ShapeSize = FVector(1,4,0);
+	TestEqual(TEXT("胶囊柱高 4 两端半径 1"), Drop(), 32., 0.1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsJointAxisTest, "Ue5MMDTools.Studio.Physics.PMXJointAxis",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsJointAxisTest::RunTest(const FString&)
+{
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsRigidBodyData Anchor;
+	Anchor.CollisionMask = 0;
+	Anchor.ShapeSize.X = 1.;
+	Anchor.RelatedBoneIndex = 0;
+	FMMDPhysicsRigidBodyData Slider = Anchor;
+	Slider.Mass = 1.f;
+	Slider.PhysicsMode = 1;
+	Slider.RelatedBoneIndex = 1;
+	FMMDPhysicsJointData Joint;
+	Joint.RigidBodyIndexA = 0;
+	Joint.RigidBodyIndexB = 1;
+	Joint.LimitPositionMin.X = -10.;
+	Joint.LimitPositionMax.X = 10.;
+	// 只允许关节局部 X 平移。旋转前锁住重力方向，绕 Z 转 90 度后沿重力方向滑动。
+	auto Drop = [&](double RotationZ)
+	{
+		Joint.Rotation.Z = RotationZ;
+		FMMDPhysicsSimulator Simulator;
+		if (!TestTrue(TEXT("初始化滑动关节"), Simulator.InitializeFromPMX({Anchor, Slider}, {Joint}, Component))) return 0.;
+		Simulator.ConfigureEnvironment(9.8f, false);
+		TArray<FTransform> Pose{FTransform::Identity, FTransform::Identity, FTransform::Identity};
+		// 留出约束误差收敛时间，再检查自由轴行程和锁定轴残差。
+		for (int32 I = 0; I < 60; ++I)
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 60.f);
+		return Pose[2].GetLocation().Z;
+	};
+	TestEqual(TEXT("未旋转的关节限制竖直位移"), Drop(0.), 0., 0.01);
+	TestEqual(TEXT("绕 Z 旋转的关节在竖直方向移动至下限"), Drop(UE_HALF_PI), -80., 0.1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsAdvanceTest, "Ue5MMDTools.Studio.Physics.PMXAdvance",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsAdvanceTest::RunTest(const FString&)
+{
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsRigidBodyData Body;
+	Body.ShapeSize.X = 1.;
+	Body.Mass = 1.f;
+	Body.RelatedBoneIndex = 0;
+	Body.PhysicsMode = 1;
+	auto Positions = [&](float Damping, float Step, int32 StepsPerFrame, int32 PausedTicks)
+	{
+		Body.LinearDamping = Damping;
+		FMMDPhysicsSimulator Simulator;
+		if (!TestTrue(TEXT("初始化自由落体"), Simulator.InitializeFromPMX({Body}, {}, Component))) return FVector::ZeroVector;
+		TArray<FTransform> Pose{FTransform::Identity, FTransform(FVector(0,0,100))};
+		auto Tick = [&](float Delta){ Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, Delta); };
+		for (int32 I = 0; I < StepsPerFrame; ++I) Tick(Step);
+		const double First = Pose[1].GetLocation().Z;
+		for (int32 I = 0; I < PausedTicks; ++I) Tick(0.f);
+		const double Held = Pose[1].GetLocation().Z;
+		for (int32 I = 0; I < StepsPerFrame; ++I) Tick(Step);
+		return FVector(First, Held, Pose[1].GetLocation().Z);
+	};
+	const FVector Frames = Positions(0.f, 1.f / 30.f, 1, 120);
+	TestTrue(TEXT("前进一帧后静止求值保持姿态"), Frames.X < 100. && Frames.X == Frames.Y);
+	TestTrue(TEXT("匀重力无动画输入时相同时间的位置与继续播放一致"), Frames.Equals(Positions(0.f, 1.f / 60.f, 2, 0), 1.e-4));
+	const FVector Damped = Positions(1.f, 1.f / 60.f, 1, 0);
+	TestEqual(TEXT("线性阻尼为 1 时下一步不继承前一步速度"), 100. - Damped.X, Damped.Y - Damped.Z, 1.e-4);
+	// 小球擦过有摩擦的固定球，分离后不再受外力矩。对照组应继续自转。
+	FMMDPhysicsRigidBodyData Fixed;
+	Fixed.ShapeSize.X = 1.;
+	Fixed.Friction = 1.f;
+	Fixed.RelatedBoneIndex = 1;
+	Body.Friction = 1.f;
+	Body.LinearDamping = 0.f;
+	auto SpinsAfterContact = [&](float AngularDamping)
+	{
+		Body.AngularDamping = AngularDamping;
+		FMMDPhysicsSimulator Simulator;
+		if (!TestTrue(TEXT("初始化擦碰样例"), Simulator.InitializeFromPMX({Body, Fixed}, {}, Component))) return false;
+		Simulator.ConfigureEnvironment(9.8f, false);
+		TArray<FTransform> Pose{FTransform::Identity, FTransform(FVector(12,0,40)), FTransform::Identity};
+		for (int32 I = 0; I < 45; ++I)
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 60.f);
+		TestTrue(TEXT("小球已离开支撑体"), Pose[1].GetLocation().Z < -16.);
+		const FQuat Before = Pose[1].GetRotation();
+		TestFalse(TEXT("摩擦产生旋转"), Before.Equals(FQuat::Identity, 1.e-4));
+		Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 60.f);
+		return !Before.Equals(Pose[1].GetRotation(), 1.e-4);
+	};
+	TestTrue(TEXT("角阻尼 0.99 时仍有残余转速"), SpinsAfterContact(0.99f));
+	TestFalse(TEXT("角阻尼 1 时消除残余转速"), SpinsAfterContact(1.f));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsWorkTest, "Ue5MMDTools.Studio.Physics.Work",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -136,10 +303,12 @@ bool FMMDStudioPhysicsWorkTest::RunTest(const FString&)
 	AddInfo(FString::Printf(TEXT("[MMDPerf] physics bones=%d bodies=%d joints=%d"), Rest.Num(), Data->Rigids.Num(), Data->Joints.Num()));
 	// 哈希各帧全部骨骼的位移和旋转，避免仅对照最后一帧。校验与复制不计入求解耗时。
 	uint32 Digest = 0;
+	bool bFinitePoses = true;
 	auto HashPose = [&](const TArray<FTransform>& Pose)
 	{
 		for (const FTransform& Bone : Pose)
 		{
+			bFinitePoses &= !Bone.ContainsNaN();
 			const FVector T = Bone.GetTranslation();
 			const FQuat Q = Bone.GetRotation();
 			Digest = FCrc::MemCrc32(&T, sizeof(T), Digest);
@@ -187,12 +356,21 @@ bool FMMDStudioPhysicsWorkTest::RunTest(const FString&)
 	LogTimes(TEXT("playback"), Times);
 	TestTrue(TEXT("物理已启动"), Player->IsPhysicsInitialized());
 	const uint64 PlayingWorlds = FMMDPhysicsSimulator::WorldCreations.Load() - InitialWorlds;
+	const TArray<FTransform> LastPose = Component->GetComponentSpaceTransforms();
 	Player->SetPlaying(false);
 	const uint64 Steps = FMMDPhysicsSimulator::SimulationCalls.Load();
 	for (int32 I = 0; I < 120; ++I) Advance();
 	TestEqual(TEXT("暂停不再推进模拟"), FMMDPhysicsSimulator::SimulationCalls.Load(), Steps);
-	const uint64 BeforeReset = FMMDPhysicsSimulator::WorldCreations.Load();
+	const auto& PausedPose = Component->GetComponentSpaceTransforms();
+	bool bPoseHeld = LastPose.Num() == PausedPose.Num();
+	for (int32 I = 0; bPoseHeld && I < LastPose.Num(); ++I)
+		bPoseHeld = LastPose[I].Equals(PausedPose[I], 1.e-4);
+	TestTrue(TEXT("暂停后所有骨骼保持最后一次播放姿态"), bPoseHeld);
 	Player->SetPlaying(true);
+	Advance();
+	TestEqual(TEXT("恢复推进一次"), FMMDPhysicsSimulator::SimulationCalls.Load(), Steps + 1);
+	TestEqual(TEXT("暂停和恢复均复用原物理世界"), FMMDPhysicsSimulator::WorldCreations.Load(), InitialWorlds + PlayingWorlds);
+	const uint64 BeforeReset = FMMDPhysicsSimulator::WorldCreations.Load();
 	for (int32 I = 0; I < 20; ++I)
 	{
 		Player->SeekMMDAnimation(0.f);
@@ -202,6 +380,7 @@ bool FMMDStudioPhysicsWorkTest::RunTest(const FString&)
 		HashPose(Component->GetComponentSpaceTransforms());
 	}
 	LogTimes(TEXT("seek"), Times);
+	TestTrue(TEXT("组件、播放器与跳转姿态均为有限数值"), bFinitePoses);
 	const uint64 SeekWorlds = FMMDPhysicsSimulator::WorldCreations.Load() - BeforeReset;
 	const uint64 BeforeOffSteps = FMMDPhysicsSimulator::SimulationCalls.Load();
 	const uint64 BeforeOff = FMMDPhysicsSimulator::WorldCreations.Load();
