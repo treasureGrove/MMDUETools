@@ -16,8 +16,8 @@ void FBakeSettings::Capture(const FTarget& Target, int32 InRate, int32 InWarmup)
 	Component = Target.Mesh;
 	Mesh = Target.Mesh->GetSkeletalMeshAsset();
 	ToWorld = Target.Mesh->GetComponentTransform();
-	Gravity = Target.Profile ? Target.Profile->Gravity : 9.8f;
-	bFloor = Target.Profile && Target.Profile->bFloor;
+	Gravity = Target.Gravity();
+	bFloor = Target.FloorEnabled();
 	Rate = InRate;
 	Warmup = InWarmup;
 	Bodies = Target.Data->Rigids;
@@ -29,7 +29,7 @@ bool FBakeSettings::Matches(const FTarget& Target, int32 InRate, int32 InWarmup)
 {
 	if (!Target.Mesh || !Target.Data || Component.Get() != Target.Mesh || Mesh.Get() != Target.Mesh->GetSkeletalMeshAsset()
 		|| !ToWorld.Equals(Target.Mesh->GetComponentTransform()) || Rate != InRate || Warmup != InWarmup
-		|| Gravity != (Target.Profile ? Target.Profile->Gravity : 9.8f) || bFloor != (Target.Profile && Target.Profile->bFloor)
+		|| Gravity != Target.Gravity() || bFloor != Target.FloorEnabled()
 		|| Bodies.Num() != Target.Data->Rigids.Num() || Joints.Num() != Target.Data->Joints.Num()) return false;
 	for (int32 I = 0; I < Bodies.Num(); ++I)
 		if (!FMMDPhysicsRigidBodyData::StaticStruct()->CompareScriptStruct(&Bodies[I], &Target.Body(I), 0)) return false;

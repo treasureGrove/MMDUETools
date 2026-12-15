@@ -180,7 +180,7 @@ namespace
 				Target.Mesh->SetUpdateAnimationInEditor(bOriginal);
 				Test.AddInfo(TEXT("[MMDPerf] verified editor tick ownership"));
 			}
-			Temporary.Reset(NewObject<UMMDPhysicsProfile>(Target.Mesh, NAME_None, RF_Transient));
+			Temporary.Reset(UMMDPhysicsProfile::Create(Target.Mesh, RF_Transient));
 			Temporary->Mesh = Target.Mesh->GetSkeletalMeshAsset();
 			Temporary->Mode = EMMDPhysicsMode::Playback;
 			Temporary->Revision = FGuid::NewGuid();

@@ -47,8 +47,8 @@ namespace MMDStudioPhysics
 		TWeakObjectPtr<USkeletalMeshComponent> Component;
 		TWeakObjectPtr<USkeletalMesh> Mesh;
 		FTransform ToWorld;
-		float Gravity = 9.8f;
-		bool bFloor = false;
+		float Gravity = UMMDPhysicsProfile::DefaultGravity;
+		bool bFloor = UMMDPhysicsProfile::DefaultFloor;
 		int32 Rate = 0;
 		int32 Warmup = 0;
 		TArray<FMMDPhysicsRigidBodyData> Bodies;
@@ -63,6 +63,8 @@ namespace MMDStudioPhysics
 		const UMMDModelDataAsset* Data = nullptr;
 		UMMDPhysicsProfile* Profile = nullptr;
 		bool Resolve(const FJsonObject* Args = nullptr);
+		float Gravity() const { return Profile ? Profile->Gravity : UMMDPhysicsProfile::DefaultGravity; }
+		bool FloorEnabled() const { return Profile ? Profile->bFloor : UMMDPhysicsProfile::DefaultFloor; }
 		const FMMDPhysicsRigidBodyData& Body(int32 I) const
 		{
 			if (Profile)

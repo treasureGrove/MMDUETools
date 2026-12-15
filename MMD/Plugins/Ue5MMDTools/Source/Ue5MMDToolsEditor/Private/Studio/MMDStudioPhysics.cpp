@@ -90,10 +90,10 @@ static void Summary(const FTarget& T, FJsonObject& Out)
 	const auto* P = T.Profile;
 	Out.SetStringField(TEXT("actor"),T.Mesh->GetOwner()->GetPathName());
 	Out.SetStringField(TEXT("mode"),!P ? TEXT("original") : P->Mode==EMMDPhysicsMode::Always ? TEXT("always") : P->Mode==EMMDPhysicsMode::Playback ? TEXT("playback") : TEXT("off"));
-	Out.SetNumberField(TEXT("gravity"),P ? P->Gravity : 9.8);
+	Out.SetNumberField(TEXT("gravity"),T.Gravity());
 	Out.SetNumberField(TEXT("bodies"),T.Data->Rigids.Num());
 	Out.SetNumberField(TEXT("joints"),T.Data->Joints.Num());
-	Out.SetBoolField(TEXT("floor"),P && P->bFloor);
+	Out.SetBoolField(TEXT("floor"),T.FloorEnabled());
 	Out.SetBoolField(TEXT("show_bodies"),P && P->bShowBodies);
 	Out.SetBoolField(TEXT("show_joints"),P && P->bShowJoints);
 	Out.SetNumberField(TEXT("body_overrides"),P ? P->RigidOverrides.Num() : 0);
@@ -167,7 +167,7 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	else if (Action != TEXT("physics.configure") && Action != TEXT("physics.restore") && Action != TEXT("physics.reset")) return Fail(TEXT("未知物理命令。"));
 	FString Mode;
 	if (Args.HasField(TEXT("mode")) && (!Args.TryGetStringField(TEXT("mode"),Mode) || (Mode != TEXT("always") && Mode != TEXT("playback") && Mode != TEXT("off")))) return Fail(TEXT("模式须为 always、playback 或 off。"));
-	float Gravity = T.Profile ? T.Profile->Gravity : 9.8f;
+	float Gravity = T.Gravity();
 	if (!Number(Args,TEXT("gravity"),Gravity,0,100)) return Fail(TEXT("重力加速度需在 0–100 m/s² 内。"));
 	for (const TCHAR* Key : {TEXT("floor"),TEXT("show_bodies"),TEXT("show_joints"),TEXT("revert")})
 		if (Args.HasField(Key) && !Args.HasTypedField<EJson::Boolean>(Key)) return Fail(TEXT("开关参数须为布尔值。"));
@@ -187,7 +187,7 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	{
 		if (!T.Profile)
 		{
-			T.Profile = NewObject<UMMDPhysicsProfile>(T.Mesh,NAME_None,RF_Transactional);
+			T.Profile = UMMDPhysicsProfile::Create(T.Mesh, RF_Transactional);
 			T.Profile->Mesh = T.Mesh->GetSkeletalMeshAsset();
 			T.Profile->bOriginalEditorTick = T.Mesh->GetUpdateAnimationInEditor();
 			T.Mesh->AddAssetUserData(T.Profile);

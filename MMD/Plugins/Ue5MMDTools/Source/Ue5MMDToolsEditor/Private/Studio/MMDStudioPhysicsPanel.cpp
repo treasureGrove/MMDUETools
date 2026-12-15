@@ -524,7 +524,9 @@ class SPhysicsPanel final : public SCompoundWidget
 				.IsChecked_Lambda([this, Flag]
 				{
 					FTarget T;
-					return ReadTarget(T) && T.Profile && T.Profile->*Flag ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+					if (!ReadTarget(T)) return ECheckBoxState::Unchecked;
+					const bool bChecked = Flag == &UMMDPhysicsProfile::bFloor ? T.FloorEnabled() : T.Profile && T.Profile->*Flag;
+					return bChecked ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 				})
 				.OnCheckStateChanged_Lambda([this, Key](ECheckBoxState State)
 				{
@@ -539,7 +541,7 @@ class SPhysicsPanel final : public SCompoundWidget
 		{
 			FTarget T;
 			if (!ReadTarget(T)) return {};
-			return T.Profile ? T.Profile->Gravity : 9.8;
+			return T.Gravity();
 		}, [this](double V)
 		{
 			FJsonObject Args;

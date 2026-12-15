@@ -46,6 +46,7 @@ struct BulletMMDRigidRuntime
     btRigidBody* Body = nullptr;
     FMMDMotionState* MotionState = nullptr;
     int32 MeshBoneIndex = INDEX_NONE;
+    int32 DrivenAncestor = INDEX_NONE;
     btTransform ShapeOffset;
     btTransform InverseShapeOffset;
     int32 PhysicsMode = 0; // 0=Kinematic, 1=Dynamic, 2=BoneTracked
@@ -102,5 +103,15 @@ private:
     // 下标保留 PMX 原顺序，同骨多刚体按原顺序写回。
     TArray<int32> DrivenByBones;
     TArray<int32> DrivingBones;
+    // 模式 2 需要使用本帧物理父骨的位置和朝向，写回前保留输入姿态。
+    TArray<int32> AlignedBodies;
+    TArray<FTransform> SolvedBones;
+    struct FInheritedBone
+    {
+        int32 Bone;
+        int32 Parent;
+        FTransform Local;
+    };
+    TArray<FInheritedBone> InheritedBones;
 	USkeletalMeshComponent* OwnerSkelComp = nullptr;
 };

@@ -15,7 +15,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsProfileTest, "Ue5MMDTools.Stud
 
 bool FMMDStudioPhysicsProfileTest::RunTest(const FString& Parameters)
 {
-	auto* Profile = NewObject<UMMDPhysicsProfile>();
+	auto* Profile = UMMDPhysicsProfile::Create(GetTransientPackage());
+	TestEqual(TEXT("新配置按 MMD 重力换算为 m/s²"), Profile->Gravity, 7.84f);
+	TestTrue(TEXT("新配置启用地面碰撞"), Profile->bFloor);
+	const auto* Legacy = GetDefault<UMMDPhysicsProfile>();
+	TestEqual(TEXT("旧包省略的重力仍为原值"), Legacy->Gravity, 9.8f);
+	TestFalse(TEXT("旧包省略的地面开关仍为关闭"), Legacy->bFloor);
+	Profile->Gravity = Legacy->Gravity;
+	Profile->bFloor = Legacy->bFloor;
+	const auto* Copy = DuplicateObject<UMMDPhysicsProfile>(Profile, GetTransientPackage());
+	TestEqual(TEXT("试播副本保留旧重力"), Copy->Gravity, Legacy->Gravity);
+	TestFalse(TEXT("试播副本保留旧地面开关"), Copy->bFloor);
 	TestTrue(TEXT("首次调整重力等设置时保持界面默认的仅播放模式"), Profile->Mode == EMMDPhysicsMode::Playback);
 	Profile->Mode = EMMDPhysicsMode::Always;
 	TestTrue(TEXT("始终模式在编辑时启用"), Profile->ShouldSimulate(false));
@@ -56,19 +66,24 @@ bool FMMDStudioPhysicsCacheTest::RunTest(const FString& Parameters)
 	MMDStudioPhysics::FTarget Target{Component, Data, nullptr};
 	MMDStudioPhysics::FBakeSettings Settings;
 	Settings.Capture(Target, 30, 10);
+	TestEqual(TEXT("无配置烘焙使用 MMD 默认重力"), Settings.Gravity, 7.84f);
+	TestTrue(TEXT("无配置烘焙默认启用地面"), Settings.bFloor);
 	TestTrue(TEXT("原始参数有效"), Settings.Matches(Target, 30, 10));
 	TestFalse(TEXT("帧率变化"), Settings.Matches(Target, 60, 10));
 	TestFalse(TEXT("预热变化"), Settings.Matches(Target, 30, 20));
 	Target.Mesh = NewObject<USkeletalMeshComponent>();
 	TestFalse(TEXT("切换角色"), Settings.Matches(Target, 30, 10));
 	Target.Mesh = Component;
-	Target.Profile = NewObject<UMMDPhysicsProfile>();
+	Target.Profile = UMMDPhysicsProfile::Create(Component);
 	Target.Profile->Mode = EMMDPhysicsMode::Off;
 	Target.Profile->bShowBodies = true;
 	TestTrue(TEXT("实时开关和显示开关不影响烘焙"), Settings.Matches(Target, 30, 10));
-	Target.Profile->bFloor = true;
-	TestFalse(TEXT("开启地面"), Settings.Matches(Target, 30, 10));
 	Target.Profile->bFloor = false;
+	TestFalse(TEXT("关闭地面"), Settings.Matches(Target, 30, 10));
+	Target.Profile->bFloor = true;
+	Target.Profile->Gravity = 9.8f;
+	TestFalse(TEXT("覆盖重力"), Settings.Matches(Target, 30, 10));
+	Target.Profile->Gravity = UMMDPhysicsProfile::DefaultGravity;
 	Target.Profile->RigidOverrides.Add(0, Data->Rigids[0]).Mass = 3.f;
 	TestFalse(TEXT("修改刚体质量"), Settings.Matches(Target, 30, 10));
 	Target.Profile->RigidOverrides.Reset();
@@ -276,6 +291,62 @@ bool FMMDStudioPhysicsAdvanceTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsTraceTest, "Ue5MMDTools.Studio.Physics.MMD932Trace",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsTraceTest::RunTest(const FString&)
+{
+	// MMD 9.32 追踪模式登记的 PMM 关键帧，单位为相对起点的 PMX 位移。见 MMD_PHYSICS_REFERENCE.md。
+	struct FSample { int32 Frame; double Floor, Filter, Box; };
+	const FSample Samples[] = {
+		{1, -.0816669, -.0816669, -.0816669}, {2, -.2722225, -.2722225, -.2722225},
+		{3, -.5716667, -.5716667, -.5716667}, {5, -1.4972229, -1.4972229, -1.4972229},
+		{10, -5.7166662, -5.7166662, -5.7166662}, {14, -11.0522232, -11.0522232, -11.0522232},
+		{15, -12.6583357, -12.6583357, -11.7833338}, {16, -14.3733358, -14.3733358, -11.6993341},
+		{17, -16.1972256, -16.1972256, -11.6455736}, {18, -15.9642239, -18.130003, -11.611167},
+		{20, -15.7196655, -22.3222294, -11.5750532}, {30, -15.5519552, -49.8166771, -11.5502882},
+		{45, -15.5500011, -111.4749985, -11.5500002}, {60, -15.5499992, -197.633316, -11.5500002}
+	};
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	TArray<FMMDPhysicsRigidBodyData> Bodies;
+	TArray<FTransform> Input{FTransform::Identity};
+	for (double X : {-6., -3., 2., 2., 6.})
+	{
+		const int32 I = Bodies.Num();
+		auto& Body = Bodies.AddDefaulted_GetRef();
+		Body.RelatedBoneIndex = I;
+		Body.Mass = I == 3 ? 0.f : 1.f;
+		Body.PhysicsMode = I == 3 ? 0 : I == 4 ? 2 : 1;
+		Body.CollisionMask = I == 1 ? 0x7fff : 0xffff;
+		Body.ShapeType = I == 3 ? 1 : 0;
+		Body.ShapeSize = I == 3 ? FVector(1.8, 2., 1.) : FVector(.45, 0, 0);
+		Input.Emplace(FVector(X * 8., 0., I == 3 ? 16. : 128.));
+	}
+	FMMDPhysicsSimulator Simulator;
+	if (!Simulator.InitializeFromPMX(Bodies, {}, Component)) return false;
+	TArray<FTransform> Pose;
+	int32 Frame = 0;
+	double MaxError = 0.;
+	for (const auto& Sample : Samples)
+	{
+		while (Frame < Sample.Frame)
+		{
+			Pose = Input;
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 30.f);
+			++Frame;
+		}
+		const double Expected[] = {Sample.Floor, Sample.Filter, Sample.Box, 0., 0.};
+		for (int32 I = 0; I < Bodies.Num(); ++I)
+		{
+			const double DeltaY = (Pose[I+1].GetLocation().Z - Input[I+1].GetLocation().Z) / 8.;
+			TestEqual(FString::Printf(TEXT("MMD 第 %d 帧，刚体 %d 的竖直位移"), Frame, I), DeltaY, Expected[I], .0001);
+			MaxError = FMath::Max(MaxError, FMath::Abs(DeltaY - Expected[I]));
+		}
+	}
+	AddInfo(FString::Printf(TEXT("MMD932 max vertical delta error=%.8f PMX"), MaxError));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsWorkTest, "Ue5MMDTools.Studio.Physics.Work",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -300,6 +371,49 @@ bool FMMDStudioPhysicsWorkTest::RunTest(const FString&)
 	const auto& Ref = Mesh->GetRefSkeleton();
 	TArray<FTransform> Rest = Ref.GetRefBonePose();
 	for (int32 I = 1; I < Rest.Num(); ++I) Rest[I] *= Rest[Ref.GetParentIndex(I)];
+	// 用真实父子骨校验模式 2。刚体故意按子、父顺序排列，子刚体中心偏离骨骼原点。
+	int32 Child = 1;
+	while (Child < Rest.Num() && Ref.GetParentIndex(Child) <= 0) ++Child;
+	if (!TestTrue(TEXT("需要一对非根父子骨"), Child < Rest.Num())) { Component->DestroyComponent(); return false; }
+	const int32 Parent = Ref.GetParentIndex(Child);
+	FMMDPhysicsRigidBodyData Dynamic;
+	Dynamic.ShapeSize.X = .45;
+	Dynamic.Mass = 1.f;
+	Dynamic.RelatedBoneIndex = Parent - 1;
+	Dynamic.PhysicsMode = 1;
+	Dynamic.CollisionMask = 0;
+	FMMDPhysicsRigidBodyData Aligned = Dynamic;
+	Aligned.RelatedBoneIndex = Child - 1;
+	Aligned.PhysicsMode = 2;
+	Aligned.ShapePosition.X += 1.5;
+	FMMDPhysicsSimulator Pair;
+	if (!Pair.InitializeFromPMX({Aligned, Dynamic}, {}, Component.Get())) { Component->DestroyComponent(); return false; }
+	const FTransform Local = Rest[Child].GetRelativeTransform(Rest[Parent]);
+	TArray<FTransform> Moved = Rest;
+	Pair.TickMMDPhysicsOnComponentTransforms(Moved, World, 1.f / 30.f);
+	for (int32 Frame = 2; Frame <= 10; ++Frame)
+	{
+		Moved = Rest;
+		Moved[Parent].SetRotation(FQuat(FVector::UpVector, UE_PI / 4.) * Rest[Parent].GetRotation());
+		Moved[Child] = Local * Moved[Parent];
+		Pair.TickMMDPhysicsOnComponentTransforms(Moved, World, 1.f / 30.f);
+	}
+	TestEqual(TEXT("父骨按原版第 10 帧自由下落"), Moved[Parent].GetLocation().Z - Rest[Parent].GetLocation().Z, -5.7166662 * 8., .001);
+	TestTrue(TEXT("偏心子刚体保持局部原点"), Moved[Child].GetRelativeTransform(Moved[Parent]).GetLocation().Equals(Local.GetLocation(), .001));
+	TestTrue(TEXT("子骨世界旋转仍由物理控制"), Moved[Child].GetRotation().Equals(Rest[Child].GetRotation(), .001));
+	// 物理父骨和模式 2 之间插入纯动画骨，写回后两段均须保留各自局部位移。
+	int32 Tip = 1;
+	while (Tip < Rest.Num() && (Ref.GetParentIndex(Tip) <= 0 || Ref.GetParentIndex(Ref.GetParentIndex(Tip)) <= 0)) ++Tip;
+	if (!TestTrue(TEXT("需要非根三骨链"), Tip < Rest.Num())) { Component->DestroyComponent(); return false; }
+	const int32 Middle = Ref.GetParentIndex(Tip);
+	const int32 Base = Ref.GetParentIndex(Middle);
+	Dynamic.RelatedBoneIndex = Base - 1;
+	Aligned.RelatedBoneIndex = Tip - 1;
+	if (!Pair.InitializeFromPMX({Aligned, Dynamic}, {}, Component.Get())) { Component->DestroyComponent(); return false; }
+	Moved = Rest;
+	Pair.TickMMDPhysicsOnComponentTransforms(Moved, World, 1.f / 30.f);
+	TestTrue(TEXT("中间骨继承物理父骨"), Moved[Middle].GetRelativeTransform(Moved[Base]).Equals(Rest[Middle].GetRelativeTransform(Rest[Base]), .001));
+	TestTrue(TEXT("模式 2 保持相对中间骨的位置"), Moved[Tip].GetRelativeTransform(Moved[Middle]).GetLocation().Equals(Rest[Tip].GetRelativeTransform(Rest[Middle]).GetLocation(), .001));
 	AddInfo(FString::Printf(TEXT("[MMDPerf] physics bones=%d bodies=%d joints=%d"), Rest.Num(), Data->Rigids.Num(), Data->Joints.Num()));
 	// 哈希各帧全部骨骼的位移和旋转，避免仅对照最后一帧。校验与复制不计入求解耗时。
 	uint32 Digest = 0;
@@ -338,7 +452,7 @@ bool FMMDStudioPhysicsWorkTest::RunTest(const FString&)
 		HashPose(Pose);
 	}
 	LogTimes(TEXT("component"), Times);
-	auto* Profile = NewObject<UMMDPhysicsProfile>(Component.Get());
+	auto* Profile = UMMDPhysicsProfile::Create(Component.Get());
 	Profile->Mesh = Mesh;
 	Profile->Revision = FGuid::NewGuid();
 	Component->AddAssetUserData(Profile);

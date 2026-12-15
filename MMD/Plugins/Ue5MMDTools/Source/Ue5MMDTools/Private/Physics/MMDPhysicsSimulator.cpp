@@ -3,6 +3,7 @@
 #include "Animation/AnimInstanceProxy.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Physics/MMDPhysicsProfile.h"
 
 
 // Internal config (previously console vars). Adjust defaults here instead of console commands.
@@ -164,7 +165,7 @@ void FMMDPhysicsSimulator::InitializeBulletWorld(int32 BodyCount)
         CollisionConfiguration
     );
 
-    DynamicsWorld->setGravity(btVector3(0.f, -9.8f, 0.f));
+    ConfigureEnvironment(UMMDPhysicsProfile::DefaultGravity, UMMDPhysicsProfile::DefaultFloor);
 }
 void FMMDPhysicsSimulator::InitializeRigidBody(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid)
 {
@@ -255,6 +256,39 @@ void FMMDPhysicsSimulator::InitializeRigidBody(const TArray<FMMDPhysicsRigidBody
         if (NewRigidBody.MeshBoneIndex == INDEX_NONE) continue;
         if (Rigid.PhysicsMode != 1) DrivenByBones.Add(Index);
         if (!bKinematic) DrivingBones.Add(Index);
+        if (Rigid.PhysicsMode == 2) AlignedBodies.Add(Index);
+    }
+    if (DrivingBones.IsEmpty()) return;
+    if (!AlignedBodies.IsEmpty()) SolvedBones.SetNum(BulletRigidsRuntime.Num());
+    // 刚体顺序与骨架层级无关。初始化时查找最近的物理祖先，按父到子校正。
+    if (const USkeletalMesh* Mesh = OwnerSkelComp ? OwnerSkelComp->GetSkeletalMeshAsset() : nullptr)
+    {
+        const auto& Skeleton = Mesh->GetRefSkeleton();
+        TArray<int32> Closest;
+        Closest.Init(INDEX_NONE, RefCS.Num());
+        for (int32 Index : DrivingBones)
+        {
+            const int32 Bone = BulletRigidsRuntime[Index].MeshBoneIndex;
+            if (Closest.IsValidIndex(Bone)) Closest[Bone] = Index;
+        }
+        for (int32 Bone = 1; Bone < Closest.Num(); ++Bone)
+        {
+            const int32 Parent = Skeleton.GetParentIndex(Bone);
+            if (Closest[Bone] != INDEX_NONE || !Closest.IsValidIndex(Parent) || Closest[Parent] == INDEX_NONE) continue;
+            Closest[Bone] = Closest[Parent];
+            InheritedBones.Add({Bone, Parent, FTransform::Identity});
+        }
+        for (int32 Index : AlignedBodies)
+        {
+            auto& RB = BulletRigidsRuntime[Index];
+            if (!Closest.IsValidIndex(RB.MeshBoneIndex)) continue;
+            const int32 Parent = Skeleton.GetParentIndex(RB.MeshBoneIndex);
+            if (Closest.IsValidIndex(Parent)) RB.DrivenAncestor = Closest[Parent];
+        }
+        AlignedBodies.Sort([this](int32 A, int32 B)
+        {
+            return BulletRigidsRuntime[A].MeshBoneIndex < BulletRigidsRuntime[B].MeshBoneIndex;
+        });
     }
 }
 
@@ -355,8 +389,24 @@ void FMMDPhysicsSimulator::TickPose(const FTransform& ComponentToWorld, float De
     {
         const auto& RB = BulletRigidsRuntime[Index];
         const btTransform BoneWorld = RB.Body->getWorldTransform() * RB.InverseShapeOffset;
-        Write(RB.MeshBoneIndex, BulletToUE(BoneWorld, UE_CM_PER_M) * ToComponent);
+        const FTransform Solved = BulletToUE(BoneWorld, UE_CM_PER_M) * ToComponent;
+        if (AlignedBodies.IsEmpty()) Write(RB.MeshBoneIndex, Solved);
+        else SolvedBones[Index] = Solved;
     }
+    if (AlignedBodies.IsEmpty()) return;
+    for (const int32 Index : AlignedBodies)
+    {
+        const auto& RB = BulletRigidsRuntime[Index];
+        FTransform Animated;
+        if (!Read(RB.MeshBoneIndex, Animated)) continue;
+        // 相对父骨保留动画位移，旋转取求解结果。偏心刚体的中心与骨骼原点可能不同。
+        FVector Origin = Animated.GetLocation();
+        FTransform Parent;
+        if (RB.DrivenAncestor != INDEX_NONE && Read(BulletRigidsRuntime[RB.DrivenAncestor].MeshBoneIndex, Parent))
+            Origin = SolvedBones[RB.DrivenAncestor].TransformPosition(Parent.InverseTransformPosition(Origin));
+        SolvedBones[Index].SetLocation(Origin);
+    }
+    for (const int32 Index : DrivingBones) Write(BulletRigidsRuntime[Index].MeshBoneIndex, SolvedBones[Index]);
 }
 
 void FMMDPhysicsSimulator::TickMMDPhysics(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms)
@@ -382,6 +432,9 @@ void FMMDPhysicsSimulator::TickMMDPhysics(FComponentSpacePoseContext& InPose, TA
 
 void FMMDPhysicsSimulator::TickMMDPhysicsOnComponentTransforms(TArray<FTransform>& Pose, const FTransform& ComponentToWorld, float DeltaSeconds)
 {
+    // 烘焙直接操作组件空间数组，需像 UE 实时姿态一样让未被刚体驱动的后代继承父骨结果。
+    for (auto& Entry : InheritedBones)
+        if (Pose.IsValidIndex(Entry.Bone)) Entry.Local = Pose[Entry.Bone].GetRelativeTransform(Pose[Entry.Parent]);
     TickPose(ComponentToWorld, DeltaSeconds,
         [&](int32 Index, FTransform& Bone)
         {
@@ -393,6 +446,8 @@ void FMMDPhysicsSimulator::TickMMDPhysicsOnComponentTransforms(TArray<FTransform
         {
             if (Pose.IsValidIndex(Index)) Pose[Index] = Bone;
         });
+    for (const auto& Entry : InheritedBones)
+        if (Pose.IsValidIndex(Entry.Bone)) Pose[Entry.Bone] = Entry.Local * Pose[Entry.Parent];
 }
 
 void FMMDPhysicsSimulator::StepSimulationMMD(float DeltaSeconds)
@@ -408,7 +463,7 @@ void FMMDPhysicsSimulator::StepSimulationMMD(float DeltaSeconds)
 
 void FMMDPhysicsSimulator::Shutdown()
 {
-    if (FloorBody) ConfigureEnvironment(9.8f, false);
+    if (FloorBody) ConfigureEnvironment(0.f, false);
     if (DynamicsWorld)
     {
         for (btGeneric6DofSpringConstraint* C : BulletJoints)
@@ -447,6 +502,9 @@ void FMMDPhysicsSimulator::Shutdown()
     BulletRigidsRuntime.Empty();
     DrivenByBones.Empty();
     DrivingBones.Empty();
+    AlignedBodies.Empty();
+    SolvedBones.Empty();
+    InheritedBones.Empty();
 
     if (DynamicsWorld)
     {
