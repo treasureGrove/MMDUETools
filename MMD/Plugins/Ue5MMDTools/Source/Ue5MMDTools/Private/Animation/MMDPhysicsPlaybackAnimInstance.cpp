@@ -2,6 +2,8 @@
 
 #include "Actors/AMMDActor.h"
 #include "Animation/AnimSingleNodeInstanceProxy.h"
+#include "Animation/AnimSequence.h"
+#include "Animation/AnimationPoseData.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Import/MMDModelDataAsset.h"
@@ -46,8 +48,10 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		}
 		// 只在 PreUpdate 借用播放器数据，工作线程仅访问模拟器及已缓存的姿态。
 		if (!Playback->bEnablePhysics || Playback->Rigids.IsEmpty()) return;
+		const bool bWasInitialized = PhysicsNode.bIsInitialized;
 		PhysicsNode.PreparePhysics(Component, Settings, Playback->Rigids, Playback->Joints,
-			Settings ? Settings->ShouldSimulate(IsPlaying()) : IsPlaying(), bHoldPausedPose);
+			Settings ? Settings->ShouldSimulate(IsPlaying()) : IsPlaying(), bHoldPausedPose, Playback->GetCurrentAsset() != nullptr);
+		if (PhysicsNode.bIsInitialized && !bWasInitialized) StartTime = GetCurrentTime();
 		if (!PhysicsNode.bIsInitialized)
 		{
 			LastPhysicsTransforms.Reset();
@@ -92,6 +96,20 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 		// 暂停保留最后的物理姿态，避免每帧继续推进 Bullet 或突然回到参考姿态。
 		if (PhysicsNode.ShouldEvaluateProfile())
 		{
+			// 单节点播放器先走时再求值。首次更新已有时间增量时，用走时前的动作姿态启动物理。
+			if (StartTime.IsSet() && PlaybackTime != StartTime.GetValue())
+			{
+				if (auto* Sequence = Cast<UAnimSequence>(CurrentAsset); Sequence && !Sequence->IsValidAdditive())
+				{
+					FPoseContext Initial(this);
+					FAnimationPoseData InitialData(Initial);
+					Sequence->GetAnimationPose(InitialData, FAnimExtractContext(double(StartTime.GetValue()), Sequence->bEnableRootMotion));
+					FComponentSpacePoseContext InitialCS(this);
+					InitialCS.Pose.InitPose(Initial.Pose);
+					PhysicsNode.PrimeMotionPose(InitialCS);
+				}
+			}
+			StartTime.Reset();
 			LastPhysicsTransforms.Reset();
 			PhysicsNode.EvaluateSkeletalControl_AnyThread(ComponentPose, LastPhysicsTransforms);
 		}
@@ -106,6 +124,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 	void ResetNode()
 	{
 		PhysicsNode = FAGN_MMDSkeletalControl();
+		StartTime.Reset();
 		bPendingReset = false;
 		LastPhysicsTransforms.Reset();
 		bHasPreviousTime = false;
@@ -113,6 +132,7 @@ struct FMMDPhysicsPlaybackProxy : public FAnimSingleNodeInstanceProxy
 	}
 
 	FAGN_MMDSkeletalControl PhysicsNode;
+	TOptional<float> StartTime;
 	TArray<FBoneTransform> LastPhysicsTransforms;
 	uint32 Revision = 0;
 	bool bPendingReset = false;

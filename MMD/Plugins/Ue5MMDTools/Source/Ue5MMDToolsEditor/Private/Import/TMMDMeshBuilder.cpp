@@ -1,4 +1,7 @@
 #include "TMMDMeshBuilder.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 #include "Import/MMDPhysicsDataUtils.h"
 #include "TPMXParser.h"
 #include "MMDModelDataAsset.h"
@@ -2371,7 +2374,7 @@ static TArray<FMMDPMXSpaceIKChain> BuildPMXSpaceIKChains(const UMMDModelDataAsse
 		FMMDPMXSpaceIKChain Chain;
 		Chain.PMXBoneIndex = PMXBoneIndex;
 		Chain.TargetPMXBoneIndex = BoneData.IKTargetBoneIndex;
-		Chain.IterationCount = FMath::Clamp(FMath::Max(BoneData.IKLoopCount, 64), 1, 256);
+		Chain.IterationCount = FMath::Clamp(BoneData.IKLoopCount, 1, 256);
 		Chain.AngleLimitRadians = BoneData.IKLimitAngle > SMALL_NUMBER ? BoneData.IKLimitAngle : PI;
 
 		int32 FirstLinkIndex = 0;
@@ -2448,6 +2451,52 @@ static bool IsMMDArmOrHandBone(const UMMDModelDataAsset* ModelDataAsset, int32 P
 	return IsMMDArmOrHandBoneName(BoneData.NameJP) || IsMMDArmOrHandBoneName(BoneData.NameEN);
 }
 
+// PMX 单轴关节的其余两轴锁在零位。直接提取局部扭转，避免引入欧拉角的多解。
+static FQuat LimitPMXHinge(const FQuat& Rotation, const FMMDPMXSpaceIKChain::FLink& Link)
+{
+	if (!Link.bHasLimit) return Rotation;
+	int32 Axis = INDEX_NONE;
+	for (int32 I = 0; I < 3; ++I)
+	{
+		const double Min = Link.LowerLimitRadians[I], Max = Link.UpperLimitRadians[I];
+		if (Min == 0. && Max == 0.) continue;
+		if (Axis != INDEX_NONE || Min > Max) return Rotation;
+		Axis = I;
+	}
+	if (Axis == INDEX_NONE) return FQuat::Identity;
+	FVector Direction = FVector::ZeroVector;
+	Direction[Axis] = 1.;
+	const double Twist = FVector::DotProduct(FVector(Rotation.X, Rotation.Y, Rotation.Z), Direction);
+	double Angle = FMath::UnwindRadians(2. * FMath::Atan2(Twist, Rotation.W));
+	const double Min = Link.LowerLimitRadians[Axis], Max = Link.UpperLimitRadians[Axis];
+	if (Angle > Max && Angle - 2. * UE_DOUBLE_PI >= Min) Angle -= 2. * UE_DOUBLE_PI;
+	if (Angle < Min && Angle + 2. * UE_DOUBLE_PI <= Max) Angle += 2. * UE_DOUBLE_PI;
+	return FQuat(Direction, FMath::Clamp(Angle, Min, Max));
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDPMXIKHingeTest, "Ue5MMDTools.Studio.Physics.PMXIKHinge",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDPMXIKHingeTest::RunTest(const FString&)
+{
+	FMMDPMXSpaceIKChain::FLink Link;
+	const FQuat Bend(FVector::ForwardVector, -.6);
+	const FQuat Combined = FQuat(FVector::UpVector, .09) * Bend;
+	TestTrue(TEXT("无约束保留原始旋转"), LimitPMXHinge(Combined, Link).Equals(Combined));
+	Link.bHasLimit = true;
+	Link.LowerLimitRadians.X = -1.;
+	Link.UpperLimitRadians.X = -.01;
+	TestTrue(TEXT("只允许局部 X 轴弯曲"), LimitPMXHinge(Combined, Link).Equals(Bend, 1.e-6));
+	TestTrue(TEXT("等价四元数结果相同"), LimitPMXHinge(Combined * -1., Link).Equals(Bend, 1.e-6));
+	TestTrue(TEXT("限制伸直角度"), LimitPMXHinge(FQuat::Identity, Link).Equals(FQuat(FVector::ForwardVector, -.01), 1.e-6));
+	TestTrue(TEXT("限制最大弯曲角度"), LimitPMXHinge(FQuat(FVector::ForwardVector, -1.5), Link).Equals(FQuat(FVector::ForwardVector, -1.), 1.e-6));
+	Link.LowerLimitRadians.Y = -.1;
+	TestTrue(TEXT("多轴关节不套用单轴限制"), LimitPMXHinge(Combined, Link).Equals(Combined));
+	return true;
+}
+#endif
+
 static void SolvePMXSpaceIKChainForFrame(const UMMDModelDataAsset* ModelDataAsset, const FMMDPMXSpaceIKChain& Chain, TArray<TArray<FTransform>>& PMXLocalTransforms, int32 FrameIndex, TArray<FTransform>& PMXComponentTransforms)
 {
 	for (int32 IterationIndex = 0; IterationIndex < Chain.IterationCount; ++IterationIndex)
@@ -2482,8 +2531,8 @@ static void SolvePMXSpaceIKChainForFrame(const UMMDModelDataAsset* ModelDataAsse
 			FTransform NewLocalTransform = ModelDataAsset->Bones.IsValidIndex(ParentIndex)
 				? NewComponentTransform.GetRelativeTransform(PMXComponentTransforms[ParentIndex])
 				: NewComponentTransform;
-			NewLocalTransform.SetRotation(NewLocalTransform.GetRotation().GetNormalized());
-			PMXLocalTransforms[Link.PMXBoneIndex][FrameIndex].SetRotation(NewLocalTransform.GetRotation());
+			PMXLocalTransforms[Link.PMXBoneIndex][FrameIndex].SetRotation(
+				LimitPMXHinge(NewLocalTransform.GetRotation().GetNormalized(), Link));
 			BuildPMXSpaceComponentPoseForFrame(ModelDataAsset, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
 		}
 	}

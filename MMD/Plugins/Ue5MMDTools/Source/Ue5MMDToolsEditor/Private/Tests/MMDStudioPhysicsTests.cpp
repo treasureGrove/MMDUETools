@@ -264,6 +264,29 @@ bool FMMDStudioPhysicsAdvanceTest::RunTest(const FString&)
 	TestTrue(TEXT("匀重力无动画输入时相同时间的位置与继续播放一致"), Frames.Equals(Positions(0.f, 1.f / 60.f, 2, 0), 1.e-4));
 	const FVector Damped = Positions(1.f, 1.f / 60.f, 1, 0);
 	TestEqual(TEXT("线性阻尼为 1 时下一步不继承前一步速度"), 100. - Damped.X, Damped.Y - Damped.Z, 1.e-4);
+	// 相同的运动学目标保持一帧。前半帧跟随运动，后半帧不应继续沿用速度。
+	auto MovingAnchor = [&](int32 Ticks)
+	{
+		FMMDPhysicsRigidBodyData Anchor = Body;
+		Anchor.PhysicsMode = 0;
+		Anchor.RelatedBoneIndex = 1;
+		FMMDPhysicsJointData Joint;
+		Joint.RigidBodyIndexA = 0;
+		Joint.RigidBodyIndexB = 1;
+		FMMDPhysicsSimulator Sim;
+		if (!TestTrue(TEXT("初始化跟随骨"), Sim.InitializeFromPMX({Anchor, Body}, {Joint}, Component))) return 0.;
+		Sim.ConfigureEnvironment(0.f, false);
+		TArray<FTransform> Pose{FTransform::Identity, FTransform::Identity, FTransform::Identity};
+		Sim.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 0.f);
+		Pose[2].SetLocation(FVector(8., 0., 0.));
+		for (int32 I = 0; I < Ticks; ++I)
+			Sim.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / (30 * Ticks));
+		return Pose[1].GetLocation().X;
+	};
+	const double Follow = MovingAnchor(2);
+	TestTrue(TEXT("运动学锚点带动动态骨"), Follow > 0.);
+	TestEqual(TEXT("30 Hz 逐帧追踪与两个独立固定步一致"), MovingAnchor(1), Follow, 1.e-5);
+	TestEqual(TEXT("半步余量累积后完整求解"), MovingAnchor(4), Follow, 1.e-5);
 	// 小球擦过有摩擦的固定球，分离后不再受外力矩。对照组应继续自转。
 	FMMDPhysicsRigidBodyData Fixed;
 	Fixed.ShapeSize.X = 1.;
@@ -344,6 +367,325 @@ bool FMMDStudioPhysicsTraceTest::RunTest(const FString&)
 		}
 	}
 	AddInfo(FString::Printf(TEXT("MMD932 max vertical delta error=%.8f PMX"), MaxError));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsMotionStartTest, "Ue5MMDTools.Studio.Physics.MMD932MotionStart",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsMotionStartTest::RunTest(const FString&)
+{
+	// Probe932 加载 VMD 后的自由落体。显式初始化与加载动作叠加仍只启动一次。
+	FMMDPhysicsRigidBodyData Ball;
+	Ball.ShapeSize.X = .45f;
+	Ball.RelatedBoneIndex = 0;
+	Ball.PhysicsMode = 1;
+	Ball.CollisionMask = 0;
+	Ball.Mass = 1.f;
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsSimulator Simulator;
+	const double DeltaY[] = {-.0272226, -.1633339, -.4083338, -.7622223};
+	for (const auto Start : {EMMDPhysicsStart::Motion, EMMDPhysicsStart::Model})
+	{
+		if (!TestTrue(TEXT("初始化自由落体"), Simulator.InitializeFromPMX({Ball}, {}, Component, Start))) return false;
+		TArray<FTransform> Pose{FTransform::Identity, FTransform(FVector(0., 0., 128.))};
+		auto Tick = [&](float Delta)
+		{
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, Delta);
+			return (Pose[1].GetLocation().Z - 128.) / 8.;
+		};
+		const double First = Tick(0.f);
+		TestEqual(TEXT("第 0 帧"), First, Start == EMMDPhysicsStart::Motion ? DeltaY[0] : 0., .00001);
+		TestEqual(TEXT("暂停不重复初始化"), Tick(0.f), First, 1.e-10);
+		if (Start == EMMDPhysicsStart::Motion)
+			for (int32 I = 1; I < UE_ARRAY_COUNT(DeltaY); ++I)
+				TestEqual(FString::Printf(TEXT("动作第 %d 帧"), I), Tick(1.f / 30.f), DeltaY[I], .00001);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsPivotTest, "Ue5MMDTools.Studio.Physics.MMD932InitialPivot",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsPivotTest::RunTest(const FString&)
+{
+	// 模型空间同一锚点跟随父骨旋转。轴向下落值取自原版第 0 帧，单位为 mm。
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsRigidBodyData Anchor;
+	Anchor.ShapeSize.X = .8f;
+	Anchor.ShapePosition = FVector(0., 18.837938f, -.1184f);
+	Anchor.RelatedBoneIndex = 0;
+	Anchor.CollisionMask = 0;
+	FMMDPhysicsRigidBodyData Hair = Anchor;
+	Hair.RelatedBoneIndex = 1;
+	Hair.PhysicsMode = 1;
+	Hair.ShapeType = 2;
+	Hair.ShapeSize = FVector(.3f, .8f, 0.);
+	Hair.ShapePosition = FVector(.69374985f, 18.260439f, -1.3643501f);
+	Hair.Mass = .01f;
+	Hair.LinearDamping = Hair.AngularDamping = .999f;
+	FMMDPhysicsJointData Joint;
+	Joint.RigidBodyIndexA = 0;
+	Joint.RigidBodyIndexB = 1;
+	Joint.Position = FVector(.69374985f, 18.65921f, -1.3643501f);
+	Joint.LimitRotationMax = FVector(.2617994f, 0., .34906587f);
+	Joint.LimitRotationMin = -Joint.LimitRotationMax;
+	Joint.SpringRotation = FVector(.5, 0., .5);
+	auto Sample = [&](double Offset, bool bRotate, bool bAdvance = false, EMMDPhysicsStart Start = EMMDPhysicsStart::Motion)
+	{
+		FMMDPhysicsSimulator Sim;
+		if (!TestTrue(TEXT("初始化关节"), Sim.InitializeFromPMX({Anchor, Hair}, {Joint}, Component, Start))) return 0.;
+		const FTransform Common(bRotate ? FQuat(FRotator(.00036, .000021, .000004)) : FQuat::Identity, FVector(.0006, 0., 0.));
+		TArray<FTransform> Pose{FTransform::Identity, Common, Common};
+		Pose[2].AddToTranslation(FVector(0., 0., Offset));
+		Sim.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, Start == EMMDPhysicsStart::Motion ? 0.f : 1.f / 60.f);
+		const double Z = Pose[2].GetLocation().Z;
+		Sim.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 0.f);
+		TestEqual(TEXT("暂停维持约束结果"), Pose[2].GetLocation().Z, Z, 1.e-8);
+		if (bAdvance) Sim.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 60.f);
+		return Pose[2].GetLocation().Z * 10.;
+	};
+	TestEqual(TEXT("公共变换下的竖直位移"), Sample(0., true), -1.940918, .001);
+	TestEqual(TEXT("无旋转起步"), Sample(0., false), -1.940918, .001);
+	TestTrue(TEXT("真实分离时限位应回正"), Sample(.01, true) > 0.);
+	TestEqual(TEXT("后续步恢复竖直限位"), Sample(0., false, true), -.97046, .001);
+	Joint.LimitPositionMin.Y = -1.;
+	Joint.LimitPositionMax.Y = 1.;
+	TestTrue(TEXT("竖直轴在限位内继续下落"), Sample(0., false, true) < -5.);
+	Joint.LimitPositionMin.Y = Joint.LimitPositionMax.Y = 0.;
+	Hair.ShapePosition = FVector(.58900422f, 19.05369949f, -1.31300032f);
+	Hair.ShapeRotation = FVector(-.12314768f, .40257198f, .28084227f);
+	Joint.Position = FVector(.397649914f, 19.49296f, -1.31299984f);
+	Joint.LimitRotationMin = Joint.LimitRotationMax = FVector::ZeroVector;
+	Joint.SpringPosition = FVector(500.);
+	TestEqual(TEXT("复合旋转和位移弹簧共用起始锚点"), Sample(0., true), -1.941071, .001);
+	Anchor.PhysicsMode = 1;
+	Anchor.Mass = 1.f;
+	TestEqual(TEXT("动态链内部使用相同的普通求解路径"), Sample(0., true),
+		Sample(0., true, false, EMMDPhysicsStart::Model), 1.e-8);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioCapsuleInertiaTest, "Ue5MMDTools.Studio.Physics.CapsuleInertia",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioCapsuleInertiaTest::RunTest(const FString&)
+{
+	// 胶囊重心和锚点水平相距 1。只锁定 Y，起始抬高 0.01 触发回正，由角位移核对惯量。
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsRigidBodyData Anchor;
+	Anchor.RelatedBoneIndex = 0;
+	Anchor.ShapeSize.X = .2;
+	Anchor.CollisionMask = 0;
+	FMMDPhysicsRigidBodyData Capsule = Anchor;
+	Capsule.RelatedBoneIndex = 1;
+	Capsule.PhysicsMode = 1;
+	Capsule.ShapeType = 2;
+	Capsule.ShapeSize = FVector(.3, .8, 0.);
+	Capsule.ShapePosition.X = 1.;
+	Capsule.Mass = 1.f;
+	FMMDPhysicsJointData Joint;
+	Joint.RigidBodyIndexA = 0;
+	Joint.RigidBodyIndexB = 1;
+	Joint.LimitPositionMax = FVector(1., 0., 1.);
+	Joint.LimitPositionMin = -Joint.LimitPositionMax;
+	Joint.LimitRotationMax = FVector(1.);
+	Joint.LimitRotationMin = -Joint.LimitRotationMax;
+	FMMDPhysicsSimulator Sim;
+	if (!Sim.InitializeFromPMX({Anchor, Capsule}, {Joint}, Component)) return false;
+	TArray<FTransform> Pose{ FTransform::Identity, FTransform::Identity, FTransform(FVector(0., 0., .08)) };
+	Sim.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 60.f);
+	const double InertiaZ = (.34 * .34 + .74 * .74) / 3.;
+	const double Angle = (98. / 60. - .5 * .01 * 60.) / (1. + InertiaZ) / 60.;
+	TestEqual(TEXT("胶囊横向转动惯量"), Pose[2].GetRotation().AngularDistance(FQuat::Identity), Angle, 1.e-6);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsDampedGravityTest, "Ue5MMDTools.Studio.Physics.MMD932DampedGravity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsDampedGravityTest::RunTest(const FString&)
+{
+	// ProbePair.pmx → pair.pmm。仅取无约束、碰撞掩码为零的 Drop 和 Filter，Root 静止。
+	struct FSample { int32 Frame; double FilterY; };
+	const FSample Samples[] = {{1, -0.08126354}, {2, -0.27020836}, {3, -0.56603527}, {5, -1.47517681}, {10, -5.56375408}, {15, -12.17032337}};
+	auto* Component = NewObject<USkeletalMeshComponent>();
+	FMMDPhysicsRigidBodyData Drop;
+	Drop.ShapeSize.X = .45f;
+	Drop.RelatedBoneIndex = 0;
+	Drop.PhysicsMode = 1;
+	Drop.CollisionMask = 0;
+	Drop.Mass = 1.f;
+	Drop.LinearDamping = 1.f;
+	FMMDPhysicsRigidBodyData Filter = Drop;
+	Filter.RelatedBoneIndex = 1;
+	Filter.LinearDamping = .2f;
+	FMMDPhysicsSimulator Simulator;
+	if (!TestTrue(TEXT("初始化阻尼球"), Simulator.InitializeFromPMX({Drop, Filter}, {}, Component))) return false;
+	const TArray<FTransform> Rest{FTransform::Identity, FTransform(FVector(-48, 0, 128)), FTransform(FVector(-24, 0, 128))};
+	TArray<FTransform> Pose;
+	int32 Frame = 0;
+	for (const auto& Sample : Samples)
+	{
+		while (Frame < Sample.Frame)
+		{
+			Pose = Rest;
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, FTransform::Identity, 1.f / 30.f);
+			++Frame;
+		}
+		TestEqual(FString::Printf(TEXT("第 %d 帧，阻尼 1 的球保持起点"), Frame), Pose[1].GetLocation().Z, 128., 1.e-5);
+		TestEqual(FString::Printf(TEXT("第 %d 帧，阻尼 0.2 的竖直位移"), Frame), (Pose[2].GetLocation().Z - 128.) / 8., Sample.FilterY, .0001);
+	}
+	return true;
+}
+
+namespace
+{
+	// 两份 PMX 中的独立关节均由静止的 Box 驱动。以球心为模型原点，组件变换还原原版位置，
+	// 使无网格测试中的骨骼与球心重合。每帧重送静止骨骼，仅由模拟器保留动态状态。
+	struct FMMD932JointProbe
+	{
+		FMMDPhysicsSimulator Simulator;
+		FTransform ToWorld;
+
+		bool Initialize(float X, bool bPendulum, float Stiffness)
+		{
+			ToWorld = FTransform(FVector(X * 8., 0., 128.));
+			FMMDPhysicsRigidBodyData Box;
+			Box.RelatedBoneIndex = 0;
+			Box.ShapeType = 1;
+			Box.ShapeSize = FVector(1.8f, 2., 1.);
+			Box.ShapePosition = FVector(2. - X, -14., 0.);
+			FMMDPhysicsRigidBodyData Ball;
+			Ball.RelatedBoneIndex = 1;
+			Ball.PhysicsMode = 1;
+			Ball.ShapeSize.X = .45f;
+			Ball.Mass = bPendulum ? .02f : 1.f;
+			Ball.LinearDamping = Ball.AngularDamping = bPendulum ? .2f : 0.f;
+			Ball.CollisionMask = X == -3.f ? 0x7fff : 0xffff;
+			FMMDPhysicsJointData Joint;
+			Joint.RigidBodyIndexA = 1;
+			Joint.RigidBodyIndexB = 0;
+			if (bPendulum)
+			{
+				Joint.Position.X = (X - .8f) - X;
+				Joint.LimitRotationMin.Z = -1.;
+				Joint.LimitRotationMax.Z = 1.;
+				Joint.SpringRotation.Z = Stiffness;
+			}
+			else Joint.LimitPositionMin.Y = -1.5;
+			auto* Component = NewObject<USkeletalMeshComponent>();
+			Component->SetWorldTransform(ToWorld);
+			return Simulator.InitializeFromPMX({Ball, Box}, {Joint}, Component);
+		}
+
+		FTransform Advance()
+		{
+			TArray<FTransform> Pose{FTransform::Identity, FTransform::Identity, FTransform::Identity};
+			Simulator.TickMMDPhysicsOnComponentTransforms(Pose, ToWorld, 1.f / 30.f);
+			return Pose[2];
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsJointStopTest, "Ue5MMDTools.Studio.Physics.MMD932JointStop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsJointStopTest::RunTest(const FString&)
+{
+	// ProbeJ.pmx → probeJ.pmm 的 Drop 连续 13 帧。probeJb.pmm 的五个重叠采样点一致。
+	const double DeltaY[] = {
+		-0.08166695, -0.27222252, -0.57166672, -0.98000050, -1.49722290, -1.64833355,
+		-1.43333340, -1.32722187, -1.32999897, -1.44166565, -1.51916599, -1.50479126, -1.50119781
+	};
+	FMMD932JointProbe Probe;
+	if (!TestTrue(TEXT("初始化限位关节"), Probe.Initialize(-6.f, false, 0.f))) return false;
+	int32 Frame = 0;
+	for (const double Expected : DeltaY)
+	{
+		++Frame;
+		TestEqual(FString::Printf(TEXT("第 %d 帧，限位回正位移"), Frame), Probe.Advance().GetLocation().Z / 8., Expected, .0001);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioPhysicsPendulumTest, "Ue5MMDTools.Studio.Physics.MMD932Pendulum",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDStudioPhysicsPendulumTest::RunTest(const FString&)
+{
+	// ProbePend.pmx → pend.pmm，连续 12 帧的 PMX 局部位移与四元数。三球在采样期间均无碰撞。
+	struct FSample { double X, Y, QZ, QW; };
+	const FSample Samples[][12] = {
+		// Drop，Z 轴弹簧 0
+		{
+			{-0.00000048, -0.07365608, -0.03755144, 0.99929470},
+			{-0.02617550, -0.23714733, -0.14676091, 0.98917198},
+			{-0.12999201, -0.47012901, -0.30279127, 0.95305687},
+			{-0.35990191, -0.70319939, -0.48900500, 0.87228096},
+			{-0.39067316, -0.70601273, -0.48182580, 0.87626696},
+			{-0.37342978, -0.68232155, -0.48002592, 0.87725425},
+			{-0.36822748, -0.67554379, -0.47957566, 0.87750047},
+			{-0.36765337, -0.67465973, -0.47946307, 0.87756199},
+			{-0.36771250, -0.67466736, -0.47943494, 0.87757736},
+			{-0.36775064, -0.67469597, -0.47942787, 0.87758124},
+			{-0.36775732, -0.67469883, -0.47942618, 0.87758219},
+			{-0.36775827, -0.67469883, -0.47942567, 0.87758243}
+		},
+		// Filter，Z 轴弹簧 0.5
+		{
+			{0.00000000, -0.07365608, -0.03755146, 0.99929464},
+			{-0.02571225, -0.23472691, -0.14523657, 0.98939693},
+			{-0.12349820, -0.45804882, -0.29461247, 0.95561677},
+			{-0.32801938, -0.67698383, -0.46641451, 0.88456625},
+			{-0.46967340, -0.74897861, -0.51561731, 0.85681897},
+			{-0.39573693, -0.69556522, -0.48855421, 0.87253350},
+			{-0.35639977, -0.66741276, -0.47004870, 0.88264042},
+			{-0.33746171, -0.65366936, -0.45922703, 0.88831890},
+			{-0.34010243, -0.65531921, -0.46149850, 0.88714093},
+			{-0.36374688, -0.67143726, -0.47740775, 0.87868184},
+			{-0.38159108, -0.68495083, -0.48462680, 0.87472099},
+			{-0.37123895, -0.67726803, -0.48072752, 0.87686998}
+		},
+		// Ball，Z 轴弹簧 5
+		{
+			{0.00000012, -0.07365704, -0.03755146, 0.99929464},
+			{-0.02175605, -0.21340275, -0.13180786, 0.99127525},
+			{-0.07536876, -0.35575867, -0.22636196, 0.97404325},
+			{-0.12636268, -0.44007492, -0.28588185, 0.95826483},
+			{-0.12925327, -0.44133663, -0.28766832, 0.95773005},
+			{-0.08086288, -0.36096954, -0.23100036, 0.97295362},
+			{-0.02454698, -0.22316742, -0.13940963, 0.99023479},
+			{0.00209725, -0.08393192, -0.05162989, 0.99866629},
+			{0.00212181, -0.02214432, -0.01291285, 0.99991661},
+			{-0.00045931, -0.04816723, -0.02987699, 0.99955356},
+			{-0.01101363, -0.14917946, -0.09337304, 0.99563116},
+			{-0.04555643, -0.28106403, -0.17768721, 0.98408699}
+		}
+	};
+	const float Centers[] = {-6.f, -3.f, 2.f};
+	const float Springs[] = {0.f, .5f, 5.f};
+	double MaxDistance = 0., MaxDegrees = 0.;
+	for (int32 I = 0; I < 3; ++I)
+	{
+		FMMD932JointProbe Probe;
+		if (!TestTrue(TEXT("初始化摆锤"), Probe.Initialize(Centers[I], true, Springs[I]))) return false;
+		int32 Frame = 0;
+		for (const auto& Sample : Samples[I])
+		{
+			++Frame;
+			const FTransform Pose = Probe.Advance();
+			const double Distance = FVector::Dist(Pose.GetLocation() / 8., FVector(Sample.X, 0., Sample.Y));
+			const FQuat Rotation = FQuat(0., -Sample.QZ, 0., Sample.QW).GetNormalized();
+			const double Degrees = FMath::RadiansToDegrees(Pose.GetRotation().AngularDistance(Rotation));
+			const FString Label = FString::Printf(TEXT("弹簧 %.1f，第 %d 帧"), Springs[I], Frame);
+			TestEqual(Label + TEXT(" 位移误差 (PMX)"), Distance, 0., .00001);
+			TestEqual(Label + TEXT(" 角度误差 (°)"), Degrees, 0., .001);
+			MaxDistance = FMath::Max(MaxDistance, Distance);
+			MaxDegrees = FMath::Max(MaxDegrees, Degrees);
+		}
+	}
+	AddInfo(FString::Printf(TEXT("MMD932 pendulum max error=%.8f PMX, %.8f degrees"), MaxDistance, MaxDegrees));
 	return true;
 }
 

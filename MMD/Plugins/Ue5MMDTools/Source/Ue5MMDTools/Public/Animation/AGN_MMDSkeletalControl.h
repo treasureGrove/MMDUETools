@@ -93,9 +93,10 @@ public:
     virtual bool HasPreUpdate() const override { return true; }
     virtual void PreUpdate(const UAnimInstance* Instance) override;
     bool ShouldEvaluateProfile() const { return bProfileActive; }
+    void PrimeMotionPose(FComponentSpacePoseContext& StartPose);
     void PreparePhysics(USkeletalMeshComponent* Component, const UMMDPhysicsProfile* Profile,
         const TArray<FMMDPhysicsRigidBodyData>& Bodies, const TArray<FMMDPhysicsJointData>& Joints,
-        bool bActive, bool bHoldPose);
+		bool bActive, bool bHoldPose, bool bHasMotion = false);
 private:
 	FGuid AppliedProfileRevision;
 	bool bProfileActive = false;

@@ -1,5 +1,6 @@
 #include "AGN_MMDSkeletalControl.h"
 #include "Animation/AnimSingleNodeInstance.h"
+#include "Animation/AnimInstanceProxy.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
@@ -18,8 +19,16 @@ void FAGN_MMDSkeletalControl::EvaluateSkeletalControl_AnyThread(
 {
 	if (!bEnablePhysics || !bProfileActive || !bIsInitialized) return;
 	SimulatorPtr->ConfigureSimulation(FixedTimeStep, MaxSubSteps);
-	SimulatorPtr->TickMMDPhysics(Output, OutBoneTransforms);
+    SimulatorPtr->TickMMDPhysics(Output, OutBoneTransforms, Output.AnimInstanceProxy->GetDeltaSeconds());
 	OutBoneTransforms.Sort(FCompareBoneTransformIndex());
+}
+
+void FAGN_MMDSkeletalControl::PrimeMotionPose(FComponentSpacePoseContext& StartPose)
+{
+    if (!bEnablePhysics || !bProfileActive || !bIsInitialized) return;
+    SimulatorPtr->ConfigureSimulation(FixedTimeStep, MaxSubSteps);
+    TArray<FBoneTransform> Ignored;
+    SimulatorPtr->TickMMDPhysics(StartPose, Ignored, 0.f);
 }
 
 void FAGN_MMDSkeletalControl::Initialize_AnyThread(const FAnimationInitializeContext& Context)
@@ -44,7 +53,7 @@ void FAGN_MMDSkeletalControl::PreUpdate(const UAnimInstance* Instance)
 
 void FAGN_MMDSkeletalControl::PreparePhysics(USkeletalMeshComponent* Component, const UMMDPhysicsProfile* Profile,
 	const TArray<FMMDPhysicsRigidBodyData>& Bodies, const TArray<FMMDPhysicsJointData>& Joints,
-	bool bActive, bool bHoldPose)
+	bool bActive, bool bHoldPose, bool bHasMotion)
 {
 	// 仅在游戏线程读取组件和覆盖数据。暂停保留上一次的世界，关闭或修改参数则作废。
 	const FGuid Revision = Profile ? Profile->Revision : FGuid();
@@ -69,7 +78,7 @@ void FAGN_MMDSkeletalControl::PreparePhysics(USkeletalMeshComponent* Component, 
 	}
 	SimulatorPtr = MakeShared<FMMDPhysicsSimulator, ESPMode::ThreadSafe>();
 	bIsInitialized = SimulatorPtr->InitializeFromPMX(EditedBodies.IsEmpty() ? Bodies : EditedBodies,
-		EditedJoints.IsEmpty() ? Joints : EditedJoints, Component);
+		EditedJoints.IsEmpty() ? Joints : EditedJoints, Component, bHasMotion ? EMMDPhysicsStart::Motion : EMMDPhysicsStart::Model);
 	if (bIsInitialized && Profile) SimulatorPtr->ConfigureEnvironment(Profile->Gravity, Profile->bFloor);
 }
 
