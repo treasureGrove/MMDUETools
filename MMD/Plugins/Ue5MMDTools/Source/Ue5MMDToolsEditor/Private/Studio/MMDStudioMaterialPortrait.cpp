@@ -7,7 +7,9 @@
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
+#include "Engine/AssetManager.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StreamableManager.h"
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/SkeletalMesh.h"
@@ -115,6 +117,25 @@ void SMaterialPortrait::ReuseSphere(UTextureRenderTarget2D* Image)
 	if (Image && !bFacial) ShowSwatch(Image, true);
 }
 
+bool SMaterialPortrait::PrepareMaterial(TSharedPtr<FStreamableHandle>& PendingLoad)
+{
+	if (MaterialLoad)
+	{
+		if (!MaterialLoad->HasLoadCompleted() && !MaterialLoad->WasCanceled()) return false;
+		if (Material.IsAssetLoaded()) return true;
+	}
+	else
+	{
+		if (Material.IsAssetLoaded()) return true;
+		// 全面板仅发起一个未完成的预览加载。切换分类或关闭页面无需回调控件。
+		if (PendingLoad && !PendingLoad->HasLoadCompleted() && !PendingLoad->WasCanceled()) return false;
+		PendingLoad = MaterialLoad = UAssetManager::GetStreamableManager().RequestAsyncLoad(Material.GetSoftObjectPath());
+		if (MaterialLoad) return false;
+	}
+	UseAssetThumbnail(TEXT("无法加载预览材质。"));
+	return false;
+}
+
 void SMaterialPortrait::SelectPart(int32 Slot)
 {
 	if (!Swatch.IsValid()) return;
@@ -131,6 +152,7 @@ void SMaterialPortrait::SelectPart(int32 Slot)
 
 void SMaterialPortrait::Reset(bool bRefreshSphere)
 {
+	if (bRefreshSphere) MaterialLoad.Reset();
 	FaceComparison.Reset();
 	FaceSlot = INDEX_NONE;
 	Tip.Reset();
@@ -151,6 +173,7 @@ void SMaterialPortrait::Reset(bool bRefreshSphere)
 
 void SMaterialPortrait::UseAssetThumbnail(const FString& Reason)
 {
+	MaterialLoad.Reset();
 	if (bTryingFace)
 	{
 		bTryingFace = false;
@@ -226,6 +249,7 @@ static UMaterialInterface* SphereMaterial(UMaterialInterface* Parent, UStaticMes
 
 void SMaterialPortrait::ShowSwatch(UTextureRenderTarget2D* Target, bool bAsSphere)
 {
+	MaterialLoad.Reset();
 	if (Target != Swatch.Get()) Swatch.Reset(Target);
 	bSphere = bAsSphere;
 	ChildSlot[SNew(SMaterialPhoto, Target)];
@@ -237,7 +261,7 @@ void SMaterialPortrait::ShowSwatch(UTextureRenderTarget2D* Target, bool bAsSpher
 
 void SMaterialPortrait::ShowSphere(UWorld* World)
 {
-	auto* Parent = Cast<UMaterialInterface>(Material.GetAsset());
+	auto* Parent = Cast<UMaterialInterface>(Material.FastGetAsset());
 	if (!World || !Parent || !Parent->GetMaterial() || Parent->GetMaterial()->MaterialDomain != MD_Surface)
 	{
 		UseAssetThumbnail(TEXT("当前资产无法在球体上预览。"));
@@ -303,7 +327,7 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, T
 	}
 	else
 	{
-		auto* Parent = Cast<UMaterialInterface>(Material.GetAsset());
+		auto* Parent = Cast<UMaterialInterface>(Material.FastGetAsset());
 		const auto* Base = Parent ? Parent->GetMaterial() : nullptr;
 		if (!Base || Base->MaterialDomain != MD_Surface || !Base->GetUsageByFlag(MATUSAGE_SkeletalMesh))
 		{
@@ -354,6 +378,7 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, T
 		Portrait.Original.Reset(Result);
 		return;
 	}
+	MaterialLoad.Reset();
 	if (bTryingFace)
 	{
 		ShowSwatch(Result, false);

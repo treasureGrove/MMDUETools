@@ -190,11 +190,11 @@ struct TMMDStandardLight
         return lerp(lerp(c00, c10, blend.x), lerp(c01, c11, blend.x), blend.y);
     }
 
-    // 3x3 tent PCF。
+    // 轻量预览使用 4 个双线性比较点，正常质量保留 3x3 tent PCF。
     void SampleShadowCascade(Texture2D shadow_map, int cascade_index,
                              float3 world_pos, float3 world_normal,
                              float4 data_0, float4 data_1, float4 data_2, float4 data_3,
-                             float additional_bias, out float shadow, out float valid)
+                             float additional_bias, bool low_quality, out float shadow, out float valid)
     {
         shadow = 1.0;
         valid = 0.0;
@@ -219,6 +219,20 @@ struct TMMDStandardLight
             local_uv.y < border || local_uv.y > 1.0 - border ||
             pixel_depth < 0.0 || pixel_depth > data_0.w)
             return;
+
+        [branch] if (low_quality)
+        {
+            float sum = 0.0;
+            [unroll] for (int i = 0; i < 4; ++i)
+            {
+                float2 offset = float2(i & 1, i >> 1) * 2.0 - 1.0;
+                sum += ShadowCompareBilinear(shadow_map, cascade_index,
+                    local_uv + offset * (0.95 / cascade_resolution), pixel_depth, data_1.w + additional_bias);
+            }
+            shadow = sum * 0.25;
+            valid = 1.0;
+            return;
+        }
 
         static const float2 tent_offsets[9] =
             {
@@ -254,6 +268,9 @@ struct TMMDStandardLight
         if (camera_forward.w < 0.5)
             return 1.0;
 
+        float4 metadata = light_data_tex.Load(int3(18, 1, 0));
+        bool low_quality = metadata.w == 1.0 && metadata.y == 1.0;
+
         const float3 world_pos = LWCToFloat(Parameters.AbsoluteWorldPosition);
         const float3 world_normal = normalize((float3)Parameters.TangentToWorld[2]);
         const float view_distance = max(dot(world_pos - camera_position.xyz, camera_forward.xyz), 0.0);
@@ -271,7 +288,7 @@ struct TMMDStandardLight
             float current_shadow;
             float current_valid;
             SampleShadowCascade(shadow_map, cascade_index, world_pos, world_normal,
-                                data_0, data_1, data_2, data_3, additional_bias,
+                                data_0, data_1, data_2, data_3, additional_bias, low_quality,
                                 current_shadow, current_valid);
             if (current_valid < 0.5)
                 continue;
@@ -292,7 +309,7 @@ struct TMMDStandardLight
                     float next_shadow;
                     float next_valid;
                     SampleShadowCascade(shadow_map, cascade_index + 1, world_pos, world_normal,
-                                        next_0, next_1, next_2, next_3, additional_bias,
+                                        next_0, next_1, next_2, next_3, additional_bias, low_quality,
                                         next_shadow, next_valid);
                     if (next_valid >= 0.5)
                         current_shadow = lerp(current_shadow, next_shadow, cascade_blend);

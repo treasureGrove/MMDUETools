@@ -27,6 +27,7 @@
 #include "Stage/MMDStageMaterialState.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
+#include "UObject/UnrealType.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Animation/Skeleton.h"
 #include "Misc/AutomationTest.h"
@@ -248,7 +249,14 @@ namespace Private
 		for (const auto& Pair : Transfer.Textures) Instance->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Pair.Key), Pair.Value);
 		if (!Transfer.TintParameter.IsNone()) Instance->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(Transfer.TintParameter), Transfer.Tint);
 		if (Transfer.Scalar.IsSet()) Instance->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Transfer.ScalarParameter), Transfer.Scalar.GetValue());
-		Instance->PostEditChange();
+		// 新建且尚未注册的实例没有子实例或场景引用。交互更新仍刷新自身资源与参数 GUID，
+		// 同时避免 UE 为每个槽遍历全部材质实例、清空虚拟纹理缓存。复制已有实例仍走完整通知。
+		if (Original) Instance->PostEditChange();
+		else
+		{
+			FPropertyChangedEvent Change(nullptr, EPropertyChangeType::Interactive);
+			Instance->PostEditChangeProperty(Change);
+		}
 		return Instance;
 	}
 

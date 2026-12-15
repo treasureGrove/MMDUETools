@@ -7,6 +7,7 @@
 #include "Widgets/SCompoundWidget.h"
 
 class FJsonObject;
+struct FStreamableHandle;
 class USkeletalMeshComponent;
 class UMaterialInterface;
 
@@ -35,6 +36,7 @@ namespace MMDStudioMaterials
 		bool IsSphere() const { return bSphere; }
 		bool HasComparison() const { return bComparison; }
 		bool IsPending(bool bHasSlot) const;
+		bool PrepareMaterial(TSharedPtr<FStreamableHandle>& PendingLoad);
 		const FAssetData& GetAsset() const { return Material; }
 	private:
 		void ShowSphere(UWorld* World);
@@ -42,6 +44,7 @@ namespace MMDStudioMaterials
 		bool WaitForShaders(UMaterialInterface* Parent, UWorld* World);
 		void UseAssetThumbnail(const FString& Reason);
 		FAssetData Material;
+		TSharedPtr<FStreamableHandle> MaterialLoad;
 		FText Label;
 		double CompileStarted = 0;
 		double NextCheck = 0;

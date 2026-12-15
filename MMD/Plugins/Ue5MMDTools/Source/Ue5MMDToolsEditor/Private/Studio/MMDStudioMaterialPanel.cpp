@@ -12,6 +12,7 @@
 #include "Editor/MMDMaterialPickerMode.h"
 #include "EditorModeManager.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/StreamableManager.h"
 #include "IContentBrowserSingleton.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
@@ -470,6 +471,7 @@ private:
 
 	void RenderNextPortrait()
 	{
+		if (PendingLoad && (PendingLoad->HasLoadCompleted() || PendingLoad->WasCanceled())) PendingLoad.Reset();
 		Swatches.RemoveAll([](const auto& W) { return !W.IsValid(); });
 		if (Swatches.IsEmpty() || !GEditor || GEditor->PlayWorld || IsGarbageCollecting()) return;
 		UWorld* World = GEditor->GetEditorWorldContext().World();
@@ -498,6 +500,7 @@ private:
 					if (Tile->GetSphere()) continue;
 				}
 			}
+			if (!Tile->PrepareMaterial(PendingLoad)) continue;
 			FJsonObject Request;
 			BuildRequest(Request, Slot, &Asset);
 			Tile->Render(Component, Slot, Frames, Request);
@@ -710,6 +713,7 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> Target;
 	TWeakObjectPtr<UMMDStageMaterialState> Snapshot;
 	TArray<TWeakPtr<SMaterialPortrait>> Swatches;
+	TSharedPtr<FStreamableHandle> PendingLoad;
 	TWeakObjectPtr<UWorld> PreviewWorld;
 	TMap<FSoftObjectPath, TStrongObjectPtr<UTextureRenderTarget2D>> SphereCache;
 	TMap<int32, FPortrait> Frames;

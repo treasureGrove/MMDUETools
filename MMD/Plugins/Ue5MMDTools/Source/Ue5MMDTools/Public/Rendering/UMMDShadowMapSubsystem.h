@@ -46,7 +46,7 @@ public:
 	virtual void Deinitialize() override;
 
 	/** 按主相机视锥计算四级方向光阴影，经典材质编辑器近景可省略无接收者的远级。 */
-	void UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView);
+	void UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView, TOptional<bool> NeedsLegacy = {});
 
 	/** 判断给定世界本帧是否需要执行旧 Unlit 阴影深度 pass（纯原生 Substrate Toon 世界按需休眠）。 */
 	bool ShouldUpdateShadowForWorld(UWorld* World) const;

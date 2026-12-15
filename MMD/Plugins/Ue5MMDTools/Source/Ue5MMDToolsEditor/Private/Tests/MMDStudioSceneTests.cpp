@@ -1,10 +1,15 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Studio/MMDStudioService.h"
+#include "Studio/MMDStudioFrameStats.h"
+#include "Studio/MMDStudioViewport.h"
+#include "Slate/SceneViewport.h"
 #include "Studio/MMDStudioMaterialPortrait.h"
 #include "CineCameraActor.h"
 #include "LevelEditorViewport.h"
 #include "Rendering/UMMDHeadBoneSubsystem.h"
 #include "Rendering/UMMDShadowMapSubsystem.h"
+#include "Rendering/UMMDAnimeLightDataSubsystem.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageMaterialState.h"
@@ -159,39 +164,121 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 			const auto Shot = FindStudioButton(Panel, TEXT("camera.frame.portrait"));
 			if (TestTrue(TEXT("半身取景"), Shot.IsValid())) Shot->SimulateClick();
 		}, .5f));
-		// 在真实视口预热后采样，头部更新在采样结束后单独计时。
-		struct FSample { int32 Frame = 0; double Last = 0; FRotator Rotation; TArray<double> Times; };
-		const auto Sample = MakeShared<FSample>();
-		ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Sample]()
+		struct FSample
 		{
-			auto* Client = GCurrentLevelEditingViewportClient;
-			if (!Client || !Client->Viewport || !Client->IsPerspective()) { AddError(TEXT("无可用视口")); return true; }
-			const double Now = FPlatformTime::Seconds();
-			const int32 Frame = Sample->Frame++;
-			if (Frame == 0) Sample->Rotation = Client->GetViewRotation();
-			if (Frame >= 60) Sample->Times.Add((Now - Sample->Last) * 1000.0);
-			Sample->Last = Now;
-			FRotator View = Sample->Rotation;
-			View.Yaw += 6.0 * FMath::Sin(Frame * UE_DOUBLE_PI / 60.0);
-			Client->SetViewRotation(View);
-			Client->Invalidate(false, false);
-			if (Frame < 239) return false;
-			Client->SetViewRotation(Sample->Rotation);
-			Sample->Times.Sort();
-			if (const auto* Shadows = UMMDShadowMapSubsystem::Get()) AddInfo(FString::Printf(TEXT("[MMDPerf] cascades=%d"), Shadows->GetLastFrameActiveCascadePasses()));
-			AddInfo(FString::Printf(TEXT("[MMDPerf] viewport=%s median=%.3f ms p95=%.3f ms"), *Client->Viewport->GetSizeXY().ToString(), Sample->Times[89], Sample->Times[170]));
-			AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
-			auto* Mesh = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
-			if (!TestNotNull(TEXT("测速角色"), Mesh)) return true;
-			const double Begin = FPlatformTime::Seconds();
-			for (int32 Index = 0; Index < 200; ++Index) UMMDHeadBoneSubsystem::UpdateComponentHeadFrame(Mesh);
-			AddInfo(FString::Printf(TEXT("[MMDPerf] head=%.4f ms/update"), 5.0 * (FPlatformTime::Seconds() - Begin)));
-			FJsonObject Args, Result;
-			FString Error;
-			if (MMDStudio::Execute(TEXT("viewport.capture"), Args, Result, Error)) AddInfo(TEXT("[MMDPerf] ") + Result.GetStringField(TEXT("image")));
-			else AddError(Error);
-			return true;
-		}, [this](){ AddError(TEXT("视口采样超时")); return true; }, 90.f));
+			int32 Frame = 0;
+			double Last = 0;
+			FRotator Rotation;
+			MMDStudio::FFrameStats Times;
+			bool bFixed = false, bOriginal = false;
+			void Restore()
+			{
+				if (!Frame) return;
+				if (auto Preview = MMDStudio::CurrentViewportPreview()) Preview->bLightweight = bOriginal;
+				if (auto* Client = GCurrentLevelEditingViewportClient)
+				{
+					Client->SetViewRotation(Rotation);
+					if (bFixed && Client->Viewport && Client->Viewport->AsSceneViewport()) Client->Viewport->AsSceneViewport()->SetFixedViewportSize(0, 0);
+					Client->Invalidate(false, false);
+				}
+			}
+		};
+		const bool bCompare = FParse::Param(FCommandLine::Get(), TEXT("MMDStudio1080"));
+		if (bCompare)
+		{
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			{
+				const auto Measure = FindStudioButton(Panel, TEXT("MMDStudio.Measure"));
+				if (TestTrue(TEXT("从工作台启动十秒采样"), Measure.IsValid())) Measure->SimulateClick();
+			}));
+		}
+		for (int32 Pass = 0; Pass < (bCompare ? 3 : 1); ++Pass)
+		{
+			const auto Sample = MakeShared<FSample>();
+			ADD_LATENT_AUTOMATION_COMMAND(FUntilCommand([this, Sample, Pass, bCompare]()
+			{
+				auto* Client = GCurrentLevelEditingViewportClient;
+				auto Preview = MMDStudio::CurrentViewportPreview();
+				if (!Client || !Client->Viewport || !Client->IsPerspective() || !Preview)
+				{ AddError(TEXT("无可用视口")); Sample->Restore(); return true; }
+				const bool bLight = Pass == 1;
+				const int32 Frame = Sample->Frame++;
+				if (Frame == 0)
+				{
+					Sample->Rotation = Client->GetViewRotation();
+					Sample->bOriginal = Preview->bLightweight;
+					Preview->bLightweight = bLight;
+					auto* Scene = Client->Viewport->AsSceneViewport();
+					if (bCompare && Scene && !Scene->HasFixedSize())
+					{
+						Scene->SetFixedViewportSize(1920, 1080);
+						Sample->bFixed = true;
+					}
+				}
+				const double Now = FPlatformTime::Seconds();
+				if (Frame >= 120) Sample->Times.Record(Now - Sample->Last);
+				Sample->Last = Now;
+				FRotator View = Sample->Rotation;
+				View.Yaw += 6.0 * FMath::Sin(Frame * UE_DOUBLE_PI / 60.0);
+				Client->SetViewRotation(View);
+				Client->Invalidate(false, false);
+				if (Frame < 299) return false;
+				Client->SetViewRotation(Sample->Rotation);
+				TestEqual(TEXT("只在轻量档改动当前帧"), Preview->LastPreviewFrame + 1 >= GFrameCounter, bLight);
+				if (bLight) TestTrue(TEXT("轻量档限制内部像素数"), Preview->LastFraction > 0.f && Preview->LastFraction <= .667f);
+				if (bCompare) TestEqual(TEXT("1080p 关卡视口"), Client->Viewport->GetSizeXY(), FIntPoint(1920,1080));
+				if (const auto* Shadows = UMMDShadowMapSubsystem::Get()) AddInfo(FString::Printf(TEXT("[MMDPerf] cascades=%d"), Shadows->GetLastFrameActiveCascadePasses()));
+				const float Fraction = bLight ? Preview->LastFraction : (Client->IsPreviewingScreenPercentage() ? Client->GetPreviewScreenPercentage() * .01f : Client->GetDefaultPrimaryResolutionFractionTarget());
+				AddInfo(FString::Printf(TEXT("[MMDPerf] pass=%d viewport=%s fraction=%.3f %s"), Pass, *Client->Viewport->GetSizeXY().ToString(), Fraction, *Sample->Times.Report()));
+				if (bCompare && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClassicTest")))
+				{
+					// 读回仅限离屏测试且在采样结束后进行，工作台测速不等待 GPU。
+					const auto* Lights = UMMDAnimeLightDataSubsystem::Get();
+					auto* Target = Lights ? Lights->GetLightDataRenderTarget() : nullptr;
+					auto* Resource = Target ? Target->GameThread_GetRenderTargetResource() : nullptr;
+					TArray<FLinearColor> Metadata;
+					if (TestTrue(TEXT("读回经典材质光照元数据"), Resource && Resource->ReadLinearColorPixels(
+						Metadata, FReadSurfaceDataFlags(RCM_MinMax, CubeFace_MAX), FIntRect(18, 1, 19, 2)) && Metadata.Num() == 1))
+					{
+						TestEqual(TEXT("元数据有效"), Metadata[0].A, 1.f);
+						TestEqual(TEXT("仅轻量预览切换到低档 PCF"), Metadata[0].G, bLight ? 1.f : 0.f);
+						TestTrue(TEXT("不更改全局阴影设置"), Lights->GetShadowFilterQuality() == EMMDShadowFilterQuality::High);
+						AddInfo(FString::Printf(TEXT("[MMDPerf] lightData=%s"), *Metadata[0].ToString()));
+					}
+				}
+				if (Pass == 0)
+				{
+					AActor* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+					auto* Mesh = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+					if (TestNotNull(TEXT("测速角色"), Mesh))
+					{
+						const double Begin = FPlatformTime::Seconds();
+						for (int32 Index = 0; Index < 200; ++Index) UMMDHeadBoneSubsystem::UpdateComponentHeadFrame(Mesh);
+						AddInfo(FString::Printf(TEXT("[MMDPerf] head=%.4f ms/update"), 5.0 * (FPlatformTime::Seconds() - Begin)));
+					}
+				}
+				FJsonObject Args, Result;
+				FString Error;
+				if (MMDStudio::Execute(TEXT("viewport.capture"), Args, Result, Error)) AddInfo(TEXT("[MMDPerf] ") + Result.GetStringField(TEXT("image")));
+				else AddError(Error);
+				Sample->Restore();
+				return true;
+			}, [this, Sample](){ Sample->Restore(); AddError(TEXT("视口采样超时")); return true; }, 90.f));
+		}
+		if (bCompare)
+		{
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Pages]() { Pages->SetActiveWidgetIndex(3); }));
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Pages]()
+			{
+				if (const auto Preview = MMDStudio::CurrentViewportPreview())
+				{
+					TGuardValue<bool> Light(Preview->bLightweight, true);
+					if (auto* Client = GCurrentLevelEditingViewportClient)
+						TestFalse(TEXT("输出页跳过轻量预览"), Preview->IsActiveThisFrame_Internal(FSceneViewExtensionContext(Client->Viewport)));
+				}
+				Pages->SetActiveWidgetIndex(0);
+			}, .2f));
+		}
 		if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCascadeTest")))
 		{
 			const auto Near = MakeShared<FVector>(FVector::ZeroVector);

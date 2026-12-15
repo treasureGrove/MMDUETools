@@ -49,7 +49,7 @@ namespace
 
 	// 只对已知使用标准级联选择的接收者裁剪。混用其他兼容材质时保留完整图集。
 	bool AccumulateClassicReceivers(UPrimitiveComponent* Primitive, const UTexture* ShadowAtlas,
-		TArray<UMaterialInterface*>& Materials, FBox& Receivers)
+		TArray<UMaterialInterface*>& Materials, TSet<const UTexture*>& Textures, FBox& Receivers)
 	{
 		if (!Primitive->IsRegistered() || !Primitive->IsVisible()) return true;
 		Materials.Reset();
@@ -71,7 +71,7 @@ namespace
 			}
 			if (Package != Outline && MMDEndfieldNativeProfile::IsLegacyMMDMaterial(Material)) return false;
 			// 自定义材质也可能直接引用图集，不依赖插件的参数名。
-			TSet<const UTexture*> Textures;
+			Textures.Reset();
 			Material->GetReferencedTexturesAndOverrides(Textures);
 			if (Textures.Contains(ShadowAtlas)) return false;
 		}
@@ -140,7 +140,7 @@ void UMMDShadowMapSubsystem::CleanupStaleCaptureActors(UWorld* World)
 	}
 }
 
-void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView)
+void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView, TOptional<bool> NeedsLegacy)
 {
 	UMMDAnimeLightDataSubsystem* LightSubsystem = UMMDAnimeLightDataSubsystem::Get();
 	if (!LightSubsystem)
@@ -177,7 +177,7 @@ void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily
 		return;
 	}
 
-	if (!ShouldUpdateShadowForWorld(World))
+	if (!(NeedsLegacy.IsSet() ? NeedsLegacy.GetValue() : ShouldUpdateShadowForWorld(World)))
 	{
 		LastFrameActiveCascadePasses = 0;
 		bLastFrameSkippedForNativeOnly = true;
@@ -548,6 +548,7 @@ void UMMDShadowMapSubsystem::CollectHiddenMMDPrimitives(UWorld* World, TSet<FPri
 #if WITH_EDITOR
 	bool bTrim = World->WorldType == EWorldType::Editor && CVarMMDTrimEditorCascades.GetValueOnGameThread() != 0;
 	TArray<UMaterialInterface*> Materials;
+	TSet<const UTexture*> Textures;
 	int32 Remaining = 256;
 #endif
 
@@ -569,7 +570,7 @@ void UMMDShadowMapSubsystem::CollectHiddenMMDPrimitives(UWorld* World, TSet<FPri
 		{
 #if WITH_EDITOR
 			// 接收阴影和投射阴影分开判断，隐藏于游戏的组件在编辑器仍可能可见。
-			if (bTrim && (--Remaining < 0 || !AccumulateClassicReceivers(Comp, ShadowMapRT, Materials, OutReceivers)))
+			if (bTrim && (--Remaining < 0 || !AccumulateClassicReceivers(Comp, ShadowMapRT, Materials, Textures, OutReceivers)))
 			{
 				bTrim = false;
 				OutReceivers.Init();
