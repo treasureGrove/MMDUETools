@@ -130,17 +130,31 @@ struct TMMDStandardLight
     //-----------------------灯光采样-----------------------
 
     //-----------------------Toon Ramp-----------------------
-    // MMD toon ramp：toon_tex 为 256×1 灰度渐变，u = Half-Lambert。
-    // toon_use_texture <= 0 或需要兜底时用程序化 pow 曲线近似共享 toon01。
+    // MMD toon ramp：兼容横向内置共享 ramp（256x1，u=Half-Lambert）与 PMX 原生竖向/方形 toon（顶部 v=0 亮、底部 v=1 暗）。
+    // toon_use_texture <= 0 或需要兜底时用程序化柔和曲线近似共享 toon01，暗面不归零。
     float3 SampleToonRamp(Texture2D toon_tex, SamplerState toon_tex_sampler, float toon_use_texture, float n_dot_l)
     {
         float half_lambert = saturate(n_dot_l * 0.5 + 0.5);
         if (toon_use_texture > 0.5)
         {
-            float3 ramp_color = Texture2DSample(toon_tex, toon_tex_sampler, float2(half_lambert, 0.5)).rgb;
-            return ramp_color;
+            uint tex_width = 1;
+            uint tex_height = 1;
+            toon_tex.GetDimensions(tex_width, tex_height);
+            float2 toon_uv;
+            if (tex_width > tex_height)
+            {
+                float half_texel = 0.5 / max((float)tex_width, 1.0);
+                toon_uv = float2(lerp(half_texel, 1.0 - half_texel, half_lambert), 0.5);
+            }
+            else
+            {
+                float half_texel = 0.5 / max((float)tex_height, 1.0);
+                toon_uv = float2(0.5, lerp(half_texel, 1.0 - half_texel, 1.0 - half_lambert));
+            }
+            return Texture2DSample(toon_tex, toon_tex_sampler, toon_uv).rgb;
         }
-        return saturate(pow(half_lambert, 1.35)).xxx;
+        float soft_ramp = smoothstep(0.15, 0.85, half_lambert);
+        return lerp(0.35, 1.0, soft_ramp).xxx;
     }
     //-----------------------Toon Ramp-----------------------
 

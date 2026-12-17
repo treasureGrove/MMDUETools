@@ -130,7 +130,9 @@ def create_standard_material(name, blend_mode):
     custom = add_expression(material, unreal.MaterialExpressionCustom, -400, -200)
     custom.set_editor_property(
         "code",
-        '#include "/Plugin/Ue5MMDTools/MMDStandard/MMDStandard.usf"\nreturn 0;',
+        "float mmd_standard_revision = 2.0;\n"
+        '#include "/Plugin/Ue5MMDTools/MMDStandard/MMDStandard.usf"\n'
+        "return float3(mmd_standard_revision, mmd_standard_revision, mmd_standard_revision);",
     )
     custom.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
     custom.set_editor_property("description", "MMD 原生管线：toon ramp + sphere + Blinn-Phong")

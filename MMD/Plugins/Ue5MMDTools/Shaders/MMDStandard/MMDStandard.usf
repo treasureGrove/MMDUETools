@@ -1,6 +1,6 @@
 // MMDStandard.usf
 // MMD 原生管线忠实还原版（struct TMMDStandard）：
-//   直接色 = base_tex × diffuse × toon_ramp(主光 Half-Lambert) × 场景阴影
+//   直接色 = base_tex × diffuse × (toon_ramp + 场景阴影向暗部收束) × 主光色
 //   环境色 = base × ambient × 天空 SH
 //   sphere = 乘算(1)/加算(2)/副画面 matcap(3)，按 PMX 原生语义
 //   高光   = specular × pow(NdotH, power)（MMD 风格：不参与 toon 门控）
@@ -50,22 +50,29 @@ struct TMMDStandard
         // 基础色 = 贴图 × 材质漫反射色。
         float3 base_color = saturate(base_texture_color * diffuse_color);
 
-        // 主光 toon：ramp 输出按 toon_strength 混向 1（strength=0 退化为无 toon 漫反射）。
+        // 主光 toon：以 Half-Lambert 查 toon 曲线，无 toon 时退回柔和 Half-Lambert（暗面保留 0.25）避免背光死黑。
         float n_dot_l = dot(world_normal, main_light_direction);
-        float3 toon_value = light_tool.SampleToonRamp(toon_tex, toon_texSampler, toon_use_texture, n_dot_l);
-        toon_value = lerp(float3(1.0, 1.0, 1.0), toon_value, saturate(toon_strength));
+        float half_lambert = saturate(n_dot_l * 0.5 + 0.5);
+        float toon_weight = saturate(toon_strength);
+        float3 raw_toon = light_tool.SampleToonRamp(toon_tex, toon_texSampler, toon_use_texture, n_dot_l);
+        float3 raw_dark_toon = light_tool.SampleToonRamp(toon_tex, toon_texSampler, toon_use_texture, -1.0);
+        float3 soft_diffuse = lerp(0.25, 1.0, half_lambert).xxx;
+        float3 toon_value = lerp(soft_diffuse, raw_toon, toon_weight);
+        float3 dark_toon = lerp(float3(0.25, 0.25, 0.25), raw_dark_toon, toon_weight);
 
-        // 场景阴影（级联 PCF）；shadow_strength 控制阴影浓度。
+        // 场景阴影（级联 PCF）：阴影区向暗部 toon 色收束，避免皮肤投影发黑发灰。
+        float shadow_weight = saturate(shadow_strength);
         float scene_shadow = 1.0;
-        [branch] if (shadow_strength > 0.0)
+        [branch] if (shadow_weight > 0.0)
             scene_shadow = light_tool.SampleMMDShadow(light_data_tex, light_data_texSampler,
                                                       mmd_shadow_map, mmd_shadow_mapSampler,
                                                       Parameters, 0.0);
-        float shadow_factor = lerp(1.0, scene_shadow, saturate(shadow_strength));
+        float shadow_factor = lerp(1.0, scene_shadow, shadow_weight);
+        float3 shadowed_toon = min(toon_value, dark_toon * lerp(1.0, 0.80, shadow_weight));
+        float3 lit_toon = lerp(shadowed_toon, toon_value, shadow_factor);
 
-        // 直接光照（主光）。
-        float3 direct_light = main_light_color * max(n_dot_l, 0.0) * shadow_factor;
-        float3 shaded_color = base_color * toon_value * direct_light;
+        // 直接光照（主光）：由 MMD toon 曲线主导明暗，不额外乘 max(n_dot_l, 0) 把背光面归零。
+        float3 shaded_color = base_color * lit_toon * main_light_color;
 
         // 其余灯：软漫反射叠加（MMD 单灯概念下的多灯自然扩展，权重默认低）。
         if (other_lights_strength > 0.001)
@@ -92,8 +99,8 @@ struct TMMDStandard
             shaded_color += base_color * other_light_sum * saturate(other_lights_strength);
         }
 
-        // 环境：MMD ambient 语义 —— base × ambient_color × 天空 SH。
-        float3 sky_irradiance = light_tool.SkyAmbient(world_normal);
+        // 环境：MMD ambient 语义 —— base × ambient_color × 天空 SH（无 SkyLight 时保留低强度底光防死黑）。
+        float3 sky_irradiance = max(light_tool.SkyAmbient(world_normal), float3(0.08, 0.08, 0.09));
         shaded_color += base_color * ambient_color * sky_irradiance * saturate(ambient_strength);
 
         // sphere：乘算模式作用在最终明暗色上，加算/副画面叠在结果上。
