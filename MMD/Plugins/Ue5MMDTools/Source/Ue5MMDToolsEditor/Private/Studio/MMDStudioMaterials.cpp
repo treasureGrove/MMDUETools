@@ -1,5 +1,6 @@
 #include "Studio/MMDStudioMaterials.h"
 #include "Studio/MMDStudioMaterialLibrary.h"
+#include "Studio/MMDStudioToonLibrary.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
@@ -12,6 +13,7 @@
 #include "EngineUtils.h"
 #include "HAL/FileManager.h"
 #include "IAssetTools.h"
+#include "Import/MMDModelDataAsset.h"
 #include "LevelUtils.h"
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
@@ -21,9 +23,11 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Rendering/MMDOutlineState.h"
 #include "ScopedTransaction.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageMaterialState.h"
+#include "Stage/MMDStudioStyleState.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #if WITH_DEV_AUTOMATION_TESTS
@@ -188,6 +192,7 @@ namespace Private
 		FLinearColor Tint;
 		FName ScalarParameter = TEXT("Opacity");
 		TOptional<float> Scalar;
+		TOptional<float> MaskClip;
 	};
 
 	bool PrepareTransfer(UMaterialInterface* Source, UMaterialInterface* Parent, const FString& From, const FString& To,
@@ -209,7 +214,7 @@ namespace Private
 			UTexture* Texture = nullptr;
 			if (!Source->GetTextureParameterValue(FHashedMaterialParameterInfo(SourceName), Texture) || !Texture)
 			{
-				if (Name == DestBase) return Fail(Error, TEXT("源材质的底图参数没有绑定贴图。"));
+				if (Name == DestBase && !Parent->GetPathName().StartsWith(Toon::Root)) return Fail(Error, TEXT("源材质的底图参数没有绑定贴图。"));
 				continue;
 			}
 			UTexture* Default = nullptr;
@@ -231,6 +236,9 @@ namespace Private
 		float Value = 1.f;
 		if (Parent->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("Opacity")), Value)
 			&& Source->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("Opacity")), Value)) Transfer.Scalar = Value;
+		if (Source->GetBlendMode() == BLEND_Masked && Parent->GetBlendMode() == BLEND_Masked && Parent->GetPathName().StartsWith(Toon::Root)
+			&& !FMath::IsNearlyEqual(Source->GetOpacityMaskClipValue(), Parent->GetOpacityMaskClipValue()))
+			Transfer.MaskClip = Source->GetOpacityMaskClipValue();
 		if (Transfer.Textures.IsEmpty() && Transfer.TintParameter.IsNone()) return Fail(Error, TEXT("没有可迁移的底图或底色参数，请选择直接使用。"));
 		return true;
 	}
@@ -242,8 +250,14 @@ namespace Private
 		UMaterialInstanceConstant* Instance = Original ? DuplicateObject<UMaterialInstanceConstant>(Original, Outer, Name)
 			: NewObject<UMaterialInstanceConstant>(Outer, Name);
 		if (!Instance) return nullptr;
-		if (Outer != GetTransientPackage()) Instance->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
+		if (Outer != GetTransientPackage())
+			Instance->SetFlags(Outer->IsA<UPackage>() ? RF_Public | RF_Standalone | RF_Transactional : RF_Transactional);
 		if (!Original) Instance->SetParentEditorOnly(Parent);
+		if (Transfer.MaskClip.IsSet())
+		{
+			Instance->BasePropertyOverrides.bOverride_OpacityMaskClipValue = true;
+			Instance->BasePropertyOverrides.OpacityMaskClipValue = Transfer.MaskClip.GetValue();
+		}
 		for (const auto& Pair : Transfer.Textures) Instance->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Pair.Key), Pair.Value);
 		if (!Transfer.TintParameter.IsNone()) Instance->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(Transfer.TintParameter), Transfer.Tint);
 		if (Transfer.Scalar.IsSet()) Instance->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Transfer.ScalarParameter), Transfer.Scalar.GetValue());
@@ -296,7 +310,7 @@ namespace Private
 			auto Entry = MakeShared<FJsonObject>();
 			Entry->SetNumberField(TEXT("slot"), Index);
 			Entry->SetStringField(TEXT("name"), Materials[Index].MaterialSlotName.ToString());
-			Entry->SetStringField(TEXT("role"), StaticEnum<EMMDMaterialRole>()->GetNameStringByValue(static_cast<int64>(UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Index))));
+			Entry->SetStringField(TEXT("role"), StaticEnum<EMMDMaterialRole>()->GetNameStringByValue(static_cast<int64>(Toon::ResolveRole(Component, Index))));
 			Entry->SetStringField(TEXT("material"), Current ? Current->GetPathName() : FString());
 			TArray<FString> Names;
 			for (const FName Name : TextureNames(Current)) Names.Add(Name.ToString());
@@ -446,7 +460,7 @@ namespace Private
 		const int32 Count = Component->GetSkeletalMeshAsset()->GetMaterials().Num();
 		bool bSameRole = false;
 		if (Args.HasField(TEXT("same_role")) && !Args.TryGetBoolField(TEXT("same_role"), bSameRole)) return Fail(Error, TEXT("same_role 必须为布尔值。"));
-		const EMMDMaterialRole Role = UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Slot);
+		const EMMDMaterialRole Role = Toon::ResolveRole(Component, Slot);
 		if (bSameRole && Role == EMMDMaterialRole::Generic) return Fail(Error, TEXT("通用槽未识别出具体部位，请取消同类替换。"));
 		UMaterialInterface*& Parent = Plan.Parent;
 		FString Mode = TEXT("parent"), SourceBase, DestBase;
@@ -471,18 +485,227 @@ namespace Private
 		Plan.bCreate = !bReset && Mode == TEXT("parent");
 		for (int32 Index = 0; Index < Count; ++Index)
 		{
-			if (Index != Slot && (!bSameRole || Role != UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Index))) continue;
+			if (Index != Slot && (!bSameRole || Role != Toon::ResolveRole(Component, Index))) continue;
 			FTransfer& Change = Plan.Changes.AddDefaulted_GetRef();
 			Change.Slot = Index;
-			Change.Replacement = Parent;
 			UMaterialInterface* Source = Component->GetMaterial(Index);
-			Plan.bBlendChanged |= Parent && Source && Source->GetBlendMode() != Parent->GetBlendMode();
-			if (Plan.bCreate && !PrepareTransfer(Source, Parent, SourceBase, DestBase, Change, Error))
+			Change.Replacement = Plan.bCreate ? Toon::MatchBlend(Parent, Source) : Parent;
+			if (Plan.bCreate && !Change.Replacement) return Fail(Error, TEXT("缺少匹配透明方式的工作台材质，已取消替换。"));
+			Plan.bBlendChanged |= Change.Replacement && Source && Source->GetBlendMode() != Change.Replacement->GetBlendMode();
+			if (Plan.bCreate && !PrepareTransfer(Source, Change.Replacement, SourceBase, DestBase, Change, Error))
 			{
 				Error = FString::Printf(TEXT("槽 %d · %s"), Index, *Error);
 				return false;
 			}
 		}
+		return true;
+	}
+
+	UMaterialInterface* MakeOutline(USkeletalMeshComponent* Component, UMaterialInterface* Source,
+		int32 Slot, FName Mode)
+	{
+		if (Mode == TEXT("off")) return nullptr;
+		if (Mode == TEXT("source")) return Source;
+		float Size = 0, Screen = 0;
+		FLinearColor Color;
+		if (!Source->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("OutlineScreenSpace")), Screen)
+			|| !Source->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("EdgeSize")), Size)
+			|| !Source->GetVectorParameterValue(FHashedMaterialParameterInfo(TEXT("EdgeColor")), Color)
+			|| !FMath::IsFinite(Size) || Size <= 0 || Color.A <= 0) return Source;
+
+		const bool bInk = Mode == TEXT("ink");
+		FLinearColor Line(.21f, .18f, .25f);
+		float Width = bInk ? 2.15f : 1.7f;
+		switch (Toon::ResolveRole(Component, Slot))
+		{
+		case EMMDMaterialRole::Skin: Line = FLinearColor(.35f, .14f, .12f); Width *= .78f; break;
+		case EMMDMaterialRole::Eye: Line = FLinearColor(.065f, .045f, .075f); Width *= .7f; break;
+		case EMMDMaterialRole::Hair: Line = FLinearColor(.09f, .165f, .21f); break;
+		case EMMDMaterialRole::Metal: Line = FLinearColor(.14f, .155f, .22f); Width *= .88f; break;
+		default: break;
+		}
+		Line = FMath::Lerp(Color, Line, .9f) * (bInk ? .1f : 1.f);
+		Line.A = Color.A;
+		auto* Instance = NewObject<UMaterialInstanceConstant>(Component, NAME_None, RF_Transactional);
+		Instance->SetParentEditorOnly(Source);
+		Instance->SetVectorParameterValueEditorOnly(TEXT("EdgeColor"), Line);
+		// 限制极细的 PMX 线宽，顶点 EdgeScale 仍由原材质处理。
+		Instance->SetScalarParameterValueEditorOnly(TEXT("EdgeSize"), FMath::Clamp(Size, .9f, 1.22f));
+		Instance->SetScalarParameterValueEditorOnly(TEXT("OutlineScreenSpace"), 1.f);
+		Instance->SetScalarParameterValueEditorOnly(TEXT("OutlinePixelWidth"), Width);
+		Instance->SetScalarParameterValueEditorOnly(TEXT("OutlineReferenceHeight"), 1080.f);
+		Instance->PostEditChange();
+		return Instance;
+	}
+
+	int32 ApplyOutlines(USkeletalMeshComponent* Component, UMMDStudioStyleState* State, FName Mode)
+	{
+		const auto* PMX = State->SourceMesh->GetAssetUserData<UMMDSkeletalMeshUserData>();
+		if (!PMX || PMX->OutlineMaterials.IsEmpty() || Component->GetOverlayMaterial()
+			|| Component->GetAssetUserData<UMMDOutlineState>()) return 0;
+
+		const bool bInitial = State->Outline.IsNone();
+		const int32 Count = FMath::Min(Component->GetNumMaterials(), PMX->OutlineMaterials.Num());
+		State->SourceOverlays.SetNum(Count);
+		State->AppliedOverlays.SetNum(Count);
+		int32 Changed = 0;
+		for (int32 I = 0; I < Count; ++I)
+		{
+			auto* Source = PMX->OutlineMaterials[I].Get();
+			if (!Source) continue;
+			auto* Current = Component->GetOverlayMaterial(true, I);
+			if (bInitial ? Current != Source : (State->SourceOverlays[I] != Source || State->AppliedOverlays[I] != Current)) continue;
+			State->SourceOverlays[I] = Source;
+			State->AppliedOverlays[I] = MakeOutline(Component, Source, I, Mode);
+			Component->SetOverlayMaterial(State->AppliedOverlays[I], true, I);
+			++Changed;
+		}
+		if (Changed) State->Outline = Mode;
+		return Changed;
+	}
+
+	bool ChangeOutlines(USkeletalMeshComponent* Component, const FJsonObject& Args, FJsonObject& Result, FString& Error)
+	{
+		FString Id;
+		if (!Args.TryGetStringField(TEXT("preset"), Id)
+			|| (Id != TEXT("source") && Id != TEXT("soft") && Id != TEXT("ink") && Id != TEXT("off")))
+			return Fail(Error, TEXT("请选择原始、柔线、墨线或关闭。"));
+		auto* State = Component->GetAssetUserData<UMMDStudioStyleState>();
+		if (!State || State->SourceMesh != Component->GetSkeletalMeshAsset() || State->Outline.IsNone())
+			return Fail(Error, TEXT("请先对带 PMX 描边的角色应用风格。"));
+		AActor* Actor = Component->GetOwner();
+		if (!Actor->IsEditable() || FLevelUtils::IsLevelLocked(Actor->GetLevel())) return Fail(Error, TEXT("当前角色不可编辑。"));
+		FScopedTransaction Transaction(LOCTEXT("Outline", "MMD Studio · 角色描边"));
+		Actor->Modify();
+		Component->Modify();
+		State->Modify();
+		const int32 Changed = ApplyOutlines(Component, State, FName(*Id));
+		if (!Changed)
+		{
+			Transaction.Cancel();
+			return Fail(Error, TEXT("没有可调整的 PMX 描边，已保留当前叠加材质。"));
+		}
+		Actor->MarkPackageDirty();
+		GEditor->RedrawLevelEditingViewports();
+		Result.SetStringField(TEXT("preset"), Id);
+		Result.SetNumberField(TEXT("changed"), Changed);
+		return true;
+	}
+
+	bool ChangeStyle(USkeletalMeshComponent* Component, const FJsonObject& Args, FJsonObject& Result, FString& Error)
+	{
+		FString Id;
+		if (!Args.TryGetStringField(TEXT("preset"), Id)) return Fail(Error, TEXT("请指定整角风格。"));
+		const bool bRestore = Id == TEXT("original");
+		const auto* Style = Toon::Styles().FindByPredicate([&Id](const Toon::FStyle& S){ return Id == S.Id; });
+		if (!Style && !bRestore) return Fail(Error, TEXT("未知整角风格。"));
+		AActor* Actor = Component->GetOwner();
+		if (!Actor->IsEditable() || FLevelUtils::IsLevelLocked(Actor->GetLevel())) return Fail(Error, TEXT("当前角色不可编辑。"));
+		if (const auto* Old = Component->GetAssetUserData<UMMDStageMaterialState>(); Old && Old->bHasMaterialSnapshot)
+			return Fail(Error, TEXT("请先恢复临时预设，再应用整角风格。"));
+
+		auto* State = Component->GetAssetUserData<UMMDStudioStyleState>();
+		auto* Mesh = Component->GetSkeletalMeshAsset();
+		const bool bMeshChanged = State && State->SourceMesh != Mesh;
+		if (bRestore && !State) return Fail(Error, TEXT("当前角色没有工作台整角风格。"));
+		if (!bRestore && bMeshChanged) return Fail(Error, TEXT("网格已更换，请先点「原材质」清理旧风格。"));
+		TArray<FTransfer> Changes;
+		TArray<FString> Skipped;
+		if (bRestore)
+		{
+			for (int32 Index = 0; Index < State->Applied.Num(); ++Index)
+			{
+				// 只撤回此风格仍然占用的槽。后加的局部调整、其他工具的修改均保留。
+				if (!State->Applied[Index] || !Component->OverrideMaterials.IsValidIndex(Index)
+					|| Component->OverrideMaterials[Index] != State->Applied[Index]) continue;
+				auto& Change = Changes.AddDefaulted_GetRef();
+				Change.Slot = Index;
+				if (!bMeshChanged && State->SourceOverrides.IsValidIndex(Index)) Change.Replacement = State->SourceOverrides[Index];
+			}
+		}
+		else
+		{
+			for (int32 Index = 0; Index < Mesh->GetMaterials().Num(); ++Index)
+			{
+				UMaterialInterface* Source = Component->GetMaterial(Index);
+				const auto Role = Toon::ResolveRole(Component, Index);
+				const auto* Recipe = Toon::ForRole(*Style, int32(Role));
+				if (!Source || Source->HasAnyFlags(RF_Transient))
+				{
+					Skipped.Add(FString::Printf(TEXT("%d · 空槽或临时材质"), Index));
+					continue;
+				}
+				if (!Recipe) return Fail(Error, TEXT("找不到对应的部位配方。"));
+				auto* Parent = LoadObject<UMaterialInterface>(nullptr, *Toon::InstancePath(*Recipe, Source->GetBlendMode()));
+				if (!Parent || !Parent->GetMaterial() || !Parent->GetMaterial()->GetUsageByFlag(MATUSAGE_SkeletalMesh))
+					return Fail(Error, FString::Printf(TEXT("缺少可用的风格材质 %s，角色未更改。"), Recipe->Label));
+				FTransfer Change;
+				Change.Slot = Index;
+				Change.Replacement = Parent;
+				FString Reason;
+				if (Source->GetBlendMode() != Parent->GetBlendMode() || !PrepareTransfer(Source, Parent, {}, {}, Change, Reason))
+				{
+					Skipped.Add(FString::Printf(TEXT("%d · %s"), Index, Reason.IsEmpty() ? TEXT("特殊混合方式") : *Reason));
+					continue;
+				}
+				Changes.Add(MoveTemp(Change));
+			}
+			if (Changes.IsEmpty()) return Fail(Error, TEXT("没有可迁移底色或贴图的槽，请在部位菜单单独试用。"));
+		}
+		FScopedTransaction Transaction(LOCTEXT("Style", "MMD Studio · 角色风格"), !GEditor->IsTransactionActive());
+		Actor->Modify();
+		Component->SetFlags(RF_Transactional);
+		Component->Modify();
+		if (bRestore)
+		{
+			for (int32 I = 0; I < State->SourceOverlays.Num(); ++I)
+			{
+				if (State->SourceOverlays[I] && State->AppliedOverlays.IsValidIndex(I)
+					&& Component->GetOverlayMaterial(true, I) == State->AppliedOverlays[I])
+					Component->SetOverlayMaterial(bMeshChanged ? nullptr : State->SourceOverlays[I].Get(), true, I);
+			}
+			Component->RemoveUserDataOfClass(UMMDStudioStyleState::StaticClass());
+		}
+		else
+		{
+			// 由组件持有，每次试色不在内容浏览器生成一整套新资产。
+			for (auto& Change : Changes)
+			{
+				auto* Instance = MakeInstance(Change.Replacement, Component, NAME_None, Change, false);
+				if (!Instance)
+				{
+					Transaction.Cancel();
+					return Fail(Error, TEXT("创建角色材质失败，未改动绑定。"));
+				}
+				Change.Replacement = Instance;
+			}
+			if (!State)
+			{
+				State = NewObject<UMMDStudioStyleState>(Component, NAME_None, RF_Transactional);
+				Component->AddAssetUserData(State);
+			}
+			State->SetFlags(RF_Transactional);
+			State->Modify();
+			State->SourceMesh = Mesh;
+			State->Preset = FName(*Id);
+			if (State->Outline.IsNone()) ApplyOutlines(Component, State, TEXT("soft"));
+			if (!State->Outline.IsNone()) Result.SetStringField(TEXT("outline"), State->Outline.ToString());
+			State->SourceOverrides.SetNum(Mesh->GetMaterials().Num());
+			State->Applied.SetNum(Mesh->GetMaterials().Num());
+			for (const auto& Change : Changes)
+			{
+				const int32 I = Change.Slot;
+				auto* Previous = Component->OverrideMaterials.IsValidIndex(I) ? Component->OverrideMaterials[I].Get() : nullptr;
+				if (State->Applied[I] != Previous) State->SourceOverrides[I] = Previous;
+				State->Applied[I] = Change.Replacement;
+			}
+		}
+		for (const auto& Change : Changes) Component->SetMaterial(Change.Slot, Change.Replacement);
+		Actor->MarkPackageDirty();
+		GEditor->RedrawLevelEditingViewports();
+		Result.SetStringField(TEXT("preset"), Id);
+		Result.SetNumberField(TEXT("changed"), Changes.Num());
+		Result.SetArrayField(TEXT("skipped"), Strings(Skipped));
 		return true;
 	}
 
@@ -504,10 +727,23 @@ namespace Private
 			return Fail(Error, State->SourceMesh == Component->GetSkeletalMeshAsset()
 				? TEXT("请先在材质页点击「恢复角色原材质」，再替换或调整材质。")
 				: TEXT("请先在材质页点击「清理旧网格预设」，再替换或调整材质。"));
+		if (Action == TEXT("material.promote"))
+		{
+			UMaterialInterface* Source = Component->GetMaterial(Slot);
+			if (!Source || Source->GetOuter() != Component || !Source->IsA<UMaterialInstanceConstant>()
+				|| !Component->GetAssetUserData<UMMDStudioStyleState>())
+				return Fail(Error, TEXT("当前槽不是工作台内嵌材质。"));
+			FTransfer Change;
+			Change.Slot = Slot;
+			if (!SaveInstance(Source, Change, Error, true)) return false;
+			BindChanges(Component, MakeArrayView(&Change, 1));
+			Result.SetStringField(TEXT("material"), Change.Replacement->GetPathName());
+			return true;
+		}
 		if (Action == TEXT("material.tune"))
 		{
 			UMaterialInterface* Source = Component->GetMaterial(Slot);
-			if (!Source || !Source->IsAsset() || Source->HasAnyFlags(RF_Transient) || !Source->GetMaterial()
+			if (!Source || (!Source->IsAsset() && Source->GetOuter() != Component) || Source->HasAnyFlags(RF_Transient) || !Source->GetMaterial()
 				|| (!Source->IsA<UMaterial>() && !Source->IsA<UMaterialInstanceConstant>()))
 				return Fail(Error, TEXT("调参需要有效的父材质或已保存的常量材质实例。"));
 			FTransfer Change;
@@ -530,7 +766,7 @@ namespace Private
 		{
 			for (FTransfer& Change : Plan.Changes)
 			{
-				if (!SaveInstance(Plan.Parent, Change, Error))
+				if (!SaveInstance(Change.Replacement, Change, Error))
 				{
 					if (!Created.IsEmpty()) Error += TEXT("。角色未改动，已保存的实例仍在 /Game/MMDStudio/Materials。");
 					Result.SetArrayField(TEXT("created"), Strings(Created));
@@ -566,7 +802,7 @@ bool PreparePreview(USkeletalMeshComponent* Source, USkinnedMeshComponent* Previ
 	{
 		for (Private::FTransfer& Change : Plan.Changes)
 		{
-			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Plan.Parent, Preview);
+			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Change.Replacement, Preview);
 			if (!Instance) return Private::Fail(Error, TEXT("无法创建临时材质实例。"));
 			Instance->SetFlags(RF_Transient);
 			for (const auto& Pair : Change.Textures) Instance->SetTextureParameterValue(Pair.Key, Pair.Value);
@@ -588,7 +824,8 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	if (Action == TEXT("material.library") || Action == TEXT("material.register") || Action == TEXT("material.unregister"))
 		return Private::LibraryAction(Action, Args, Result, Error);
 	if (Action != TEXT("material.list") && Action != TEXT("material.apply") && Action != TEXT("material.reset")
-		&& Action != TEXT("material.parameters") && Action != TEXT("material.tune") && Action != TEXT("material.restore"))
+		&& Action != TEXT("material.promote") && Action != TEXT("material.outline")
+		&& Action != TEXT("material.parameters") && Action != TEXT("material.tune") && Action != TEXT("material.restore") && Action != TEXT("material.style"))
 		return Private::Fail(Error, TEXT("不支持的材质操作。"));
 	FString Path;
 	if (Args.HasField(TEXT("actor")) && (!Args.TryGetStringField(TEXT("actor"), Path) || Path.IsEmpty()))
@@ -596,6 +833,8 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	USkeletalMeshComponent* Component = Private::ResolveCharacter(Path, Error);
 	if (!Component) return false;
 	Result.SetStringField(TEXT("actor"), Component->GetOwner()->GetPathName());
+	if (Action == TEXT("material.style")) return Private::ChangeStyle(Component, Args, Result, Error);
+	if (Action == TEXT("material.outline")) return Private::ChangeOutlines(Component, Args, Result, Error);
 	if (Action == TEXT("material.restore"))
 	{
 		const auto* State = Component->GetAssetUserData<UMMDStageMaterialState>();

@@ -1,8 +1,10 @@
 # 终末地后端怎样随插件分发
 
-适配范围：**UE 5.8.3 / CL58210709，Win64 桌面延迟渲染**。实际运行验证为D3D12 SM6。最近核查日期：2026-10-16。这是一份固定引擎版本的插件适配，不是跨版本自定义 ShadingModel API。
+2026-12-19 UTC 更新。适配表登记 **UE 5.8.3 / CL58210709 和 5.8.4 / CL58902052**，目标为 Win64 桌面延迟渲染。5.8.4 的 D3D12 SM6 适配器探针已读回协议 15。每个版本都校验 16 份 shader 和存在时的两份 C++ 源文件。未登记的 CL 或不匹配的签名继续回退。下文有日期的旧画面与 Cook 结果仅属于当时版本。
 
-**当前源码版本（2026-10-19）**：共享后端 `mmd-native-bsdf-v15-style-profiles`／Cooked协议15／Graph7／终末地Profile布局42；payload5／FaceData5／Frame1保持。v15增加独立暖暖分支及两份必需USH，终末地七父材质／15包与既有着色响应保持；没有新RT、GBuffer字段或修改安装引擎。旧Cooked库必须重Cook；本轮尚未验证完整BuildPlugin／Cooked／Shipping，不能沿用下面v14的分发结果。
+**2026-12-19 UTC 分发验证**。UE 5.8.4 Win64 BuildPlugin 通过编辑器 Development 和游戏 Development、Shipping 构建。发行包核对 69 个工作台资源及四个带许可的预览动作。空白宿主通过适配器探针与工作台材质只读检查，协议读回 15，资源检查无错误、无警告、无写入。本机报告在 `Saved/Dist1220-B/distribution.json`。未在该包上验证独立 Cooked 游戏和最终画面。开发工程的视口实拍记录在仓库的[试拍归档](Screenshots/2026-12-19-studio-looks/README.md)。
+
+**协议沿革（2026-10-19）**：共享后端 `mmd-native-bsdf-v15-style-profiles`／Cooked协议15／Graph7／终末地Profile布局42；payload5／FaceData5／Frame1保持。v15增加独立暖暖分支及两份必需USH，终末地七父材质／15包与既有着色响应保持；没有新RT、GBuffer字段或修改安装引擎。旧Cooked库必须重Cook；当时尚未验证完整BuildPlugin／Cooked／Shipping，不能沿用下面v14的分发结果。
 
 ## 历史验证：v14（2026-10-16）
 
@@ -38,11 +40,11 @@
 
 插件包包含运行时与编辑器模块、自己的 USH、材质与预设、Bullet 依赖、维护文档及验证脚本。**不包含生成的引擎 shader 目录镜像、参考游戏角色、Saved、DDC 或本机编译缓存。**
 
-当前版本必须同时分发 `Shaders/Core/TMMDEndfieldSkinResponse.ush` 与 `Source/Ue5MMDTools/Private/Rendering/MMDEndfieldSkinLutData.inl`。前者由后端纳入shader源签名，后者为重新编译插件所需的原创CPU配方；不能只带二进制后漏掉下游源码依赖。v14的EFCastClean16c已核对15份冻结Source／HLSL与15个V2资产SHA256；空白宿主仍须独立检查协议14与Graph7材质编译，不能把文件一致当作该步骤通过。
+当前版本需同时分发 `Shaders/Core/TMMDEndfieldSkinResponse.ush` 与 `Source/Ue5MMDTools/Private/Rendering/MMDEndfieldSkinLutData.inl`。前者纳入 shader 源签名，后者提供重新编译所需的原创 CPU 配方。工作台还需要 `TMMDStudioSurface.usf` 和 `Content/Resources/StudioToon` 的 69 个生成资产。[画面指南](STUDIO_LOOKS.md)说明独立检查方法。空白宿主仍须独立检查协议 15 与 Graph7 材质编译。
 
 Skin的原创6³ LUT仍为recipe1的216点，存于既有Profile Specular.RGB固定256槽，Specular.A仍为RD.A。Diffuse.A空隙标记布局42，九个平台的位置及其余八个控制值合同保留；216槽存泛红强度／NoL宽度／角宽度，217槽存Tint RGB。shader兼容41且泛红为0；42尾槽无效仅关泛红，仍保护cube不被误当RS。这里没有新增GBuffer／RT或真实空间SSS pass，也不分发客户端SkinLUT原图／重采样数据。RefineMask缺失的脸部视角响应仍是近似。
 
-仓库 `Resources` 中的 PMX 模型和 VMD 动作仅用于本机验证，过滤器不会把这些目录及配套模型纹理打进插件包；仅保留 UI 图标和自有 Garden 舞台图片。换测试模型不会给用户增加一套角色资源依赖。
+本机 PMX、测试动作及配套模型纹理不进入发行包。过滤器保留 UI、舞台图片和附许可的四个 MMDAgent 展示动作。分发检查按 `Resources/PreviewMotions/MMDAgent/source_manifest.json` 逐项核对这四个文件、三组 README 和 COPYRIGHT，拒绝其他 PMX、PMD、VRM 和 VMD。
 
 ```mermaid
 flowchart LR
@@ -60,7 +62,7 @@ flowchart LR
 1. BuildPlugin 默认不收集插件根目录的 `ThirdParty`。原包会漏掉 Bullet，而下游 C++ 工程的 Build.cs 仍引用这些头文件和库。现在由 `Config/FilterPlugin.ini` 显式收集；当前依赖只有 Windows `.lib`，descriptor 明确声明 Win64。
 2. 后端原先启动时必须读取 CustomOutput 的私有 `.cpp/.h` 来生成签名。二进制插件可以没有这些源文件。现在材质输出名称、次序、默认值与打包约定由模块内的协议版本参与签名，自己的 USH 和引擎源 hash 继续逐项校验。修改这些约定必须同步升级协议并重新 Cook。
 
-自v8起保留 **Cooked全局shader协议门控**，当前适配副本在 `ToonProfileCommon.ush` 声明协议14；指纹shader只有编译看到该版本时才保留相应命名参数。C++从编译反射记录它，并随shader内存镜像序列化。游戏初始化后检查已加载记录，匹配当前协议14才允许Profile路由；普通未开启后端的Cook记录为0，启动参数不能把0或旧协议变成14。下面v8实测仍保留当时的协议8结果，不是新版本结果。
+自 v8 起保留 **Cooked 全局 shader 协议门控**。当前适配副本在 `ToonProfileCommon.ush` 声明协议 15。指纹 shader 在编译看到该版本时保留相应命名参数。C++ 从编译反射记录它，并随 shader 内存镜像序列化。游戏初始化后，只有匹配当前协议 15 才允许 Profile 路由。普通未开启后端的 Cook 记录为 0，启动参数不能替换编译记录。下面 v8 实测保留当时的协议 8 结果。
 
 该 shader **只用于读取编译记录，没有 dispatch，也没有新增一帧或逐像素光照 pass**。它证明这一份全局 shader 见过正确适配头，不能证明所有材质内核都正确；仍须全新 Cook 和实际绘制。完全缺少该新 shader 的旧包可能先被 UE 全局 shader 完整性检查拒绝，必须重新 Cook，不能承诺旧包都能自动回退。
 
@@ -78,9 +80,11 @@ flowchart LR
 
 脚本运行 UE 的 BuildPlugin（Editor Development、Game Development、Shipping），核查包内所需文件，然后把发行包复制到一个空白项目。测试副本移出 CustomOutput 的私有 `.cpp`，发行原包不变；该项目没有本仓库角色和工程配置，使用 `-AdapterOnly` 实际检查目录映射、源码完整性、全局协议及七个已发布父材质编译（含Face三模式与专用描边）。结果写入 `distribution.json`；日志和宿主留在输出目录便于定位。
 
-`distribution.json` 的 `expected_*` 是待核对版本要求；`skin_response_sources_verified`只代表两个源文件完整，`clean_host_adapter_verified`须在当前协议14及Graph7材质编译检查后才能置为真。两者都不代表皮肤画质或Cooked游戏已验证；历史v12报告仍按当时协议12解释。
+`distribution.json` 的 `expected_*` 是待核对版本要求。`skin_response_sources_verified` 只代表两个源文件完整，`studio_assets_verified` 记录按文件核验的工作台资产数，`clean_host_adapter_verified` 须通过当前协议 15 及七个 Graph7 配套材质的编译检查。画质及 Cooked 游戏仍需单独验证。
 
-`-BuildOnly` 仅做打包与文件检查。**AdapterOnly 不绘制模型，也不代表画质验收或 Cooked 游戏通过。** 渲染和打包运行须另附实拍与 Cook 来源。
+同一干净宿主随后用 `MMDStudioToon` 只读核验工作台材质和无缝背景纸，成功才写入 `clean_host_studio_verified`。详见 `clean-host-studio.log`。
+
+`-BuildOnly` 仅做打包与文件检查。AdapterOnly 不绘制模型。渲染和打包游戏运行需另附实拍与 Cook 来源。
 
 可选 `-SharedDataCachePath` 指定本机 DDC 以节省重复编译时间；DDC 不进入发行包，也不替代 shader 源 hash 和实际编译状态检查。干净宿主指没有源工程配置、角色和源码依赖，并不声称该次测试删除了全机编译缓存。
 

@@ -1,4 +1,5 @@
 #include "Studio/MMDStudioMaterialPortrait.h"
+#include "Studio/MMDStudioToonLibrary.h"
 #include "Studio/MMDStudioMaterials.h"
 #include "AssetThumbnail.h"
 #include "Components/PoseableMeshComponent.h"
@@ -16,6 +17,9 @@
 #include "Materials/MaterialInterface.h"
 #include "Materials/Material.h"
 #include "MaterialShared.h"
+#include "LevelEditorViewport.h"
+#include "RenderingThread.h"
+#include "SceneManagement.h"
 #include "Misc/ScopeExit.h"
 #include "Rendering/DrawElements.h"
 #include "ThumbnailRendering/ThumbnailManager.h"
@@ -53,7 +57,7 @@ private:
 	FSlateBrush Brush;
 };
 
-static UTextureRenderTarget2D* Photograph(UPrimitiveComponent* Subject, const FMaterialFrame& Camera)
+static UTextureRenderTarget2D* Photograph(UPrimitiveComponent* Subject, const FMaterialFrame& Camera, float Exposure = 1.f)
 {
 	auto* Target = NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient);
 	Target->ClearColor = FLinearColor::Black;
@@ -75,7 +79,7 @@ static UTextureRenderTarget2D* Photograph(UPrimitiveComponent* Subject, const FM
 	Capture->PostProcessSettings.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
 	Capture->PostProcessSettings.AutoExposureApplyPhysicalCameraExposure = false;
 	Capture->PostProcessSettings.bOverride_AutoExposureBias = true;
-	Capture->PostProcessSettings.AutoExposureBias = 0.f;
+	Capture->PostProcessSettings.AutoExposureBias = FMath::Log2(Exposure);
 	Capture->FOVAngle = Camera.FOV;
 	Capture->SetWorldLocationAndRotation(Camera.Location, Camera.Rotation);
 	Capture->RegisterComponentWithWorld(Subject->GetWorld());
@@ -158,6 +162,14 @@ bool SMaterialPortrait::WaitForShaders(UMaterialInterface* Parent, UWorld* World
 // 仅内置父材质用统一底色比较明暗。透明和遮罩用同一条半透明带展示混合方式。
 static UMaterialInterface* SphereMaterial(UMaterialInterface* Parent, UStaticMeshComponent* Sphere)
 {
+	if (const auto* Recipe = Toon::Find(Parent->GetPathName()))
+	{
+		auto* Sample = UMaterialInstanceDynamic::Create(Parent, Sphere);
+		if (!Sample) return Parent;
+		Sample->SetFlags(RF_Transient);
+		Sample->SetVectorParameterValue(TEXT("DiffuseColor"), FLinearColor::FromSRGBColor(Recipe->Swatch));
+		return Sample;
+	}
 	if (!Parent->IsA<UMaterial>() || !Parent->GetPathName().StartsWith(TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMD"))) return Parent;
 	const FName Base = BaseTextureParameter(Parent);
 	if (Base.IsNone()) return Parent;
@@ -222,14 +234,14 @@ void SMaterialPortrait::ShowSphere(UWorld* World)
 	ShowSwatch(Photograph(Sphere, { Center - View.Vector() * 230., View, 28.f }), true);
 }
 
-void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, TMap<int32, FPortrait>& Frames, const FJsonObject& Request)
+void SMaterialPortrait::Render(UWorld* SwatchWorld, USkeletalMeshComponent* Source, int32 Selected, TMap<int32, FPortrait>& Frames, const FJsonObject& Request)
 {
 	USkeletalMesh* Mesh = Source ? Source->GetSkeletalMeshAsset() : nullptr;
 	const int32 Face = !Swatch.IsValid() && !bFaceFailed && bFacial ? FindFaceSlot(Source) : INDEX_NONE;
 	bTryingFace = Face != INDEX_NONE;
 	if (!Swatch.IsValid() && !bTryingFace)
 	{
-		ShowSphere(GEditor->GetEditorWorldContext().World());
+		ShowSphere(SwatchWorld);
 		if (bSphere)
 		{
 			CompileStarted = NextCheck = 0;
@@ -246,6 +258,25 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, T
 		return;
 	}
 	UWorld* World = Source->GetWorld();
+	if (!Portrait.Exposure)
+	{
+		// 在渲染线程取一次曝光，前后两张共用。切换部位或关面板不阻塞视口。
+		Portrait.Exposure = MakeShared<TAtomic<float>, ESPMode::ThreadSafe>(1.f);
+		auto* Viewport = GCurrentLevelEditingViewportClient;
+		auto* View = Viewport && Viewport->GetWorld() == World && Viewport->IsPerspective() ? Viewport->ViewState.GetReference() : nullptr;
+		if (View)
+		{
+			Portrait.Exposure->Store(0.f);
+			ENQUEUE_RENDER_COMMAND(MMDStudioPortraitExposure)([View, Value = Portrait.Exposure](FRHICommandListImmediate&)
+			{
+				float Exposure = View->GetLastEyeAdaptationExposure();
+				if (!(Exposure > 0)) Exposure = View->GetPreExposure();
+				Value->Store(FMath::IsFinite(Exposure) && Exposure > 0 ? FMath::Clamp(Exposure, 1.f / 65536.f, 16.f) : 1.f);
+			});
+		}
+	}
+	const float Exposure = Portrait.Exposure->Load();
+	if (!(Exposure > 0)) return;
 	const bool bOriginal = !Portrait.Original.IsValid();
 	if (bOriginal)
 	{
@@ -280,6 +311,9 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, T
 	Copy->SetSkinnedAssetAndUpdate(Mesh);
 	Copy->SetWorldTransform(Portrait.Transform);
 	for (int32 Index = 0; Index < Source->GetNumMaterials(); ++Index) Copy->SetMaterial(Index, Source->GetMaterial(Index));
+	const auto& Outlines = Source->GetComponentMaterialSlotsOverlayMaterial();
+	for (int32 I = 0; I < Outlines.Num(); ++I)
+		if (Outlines[I]) Copy->SetOverlayMaterial(Outlines[I], true, I);
 	FString Error;
 	FJsonObject Trial = Request;
 	if (bTryingFace && Selected != Slot)
@@ -301,7 +335,8 @@ void SMaterialPortrait::Render(USkeletalMeshComponent* Source, int32 Selected, T
 	}
 	Copy->BoneSpaceTransforms = Portrait.Bones;
 	Copy->RefreshBoneTransforms();
-	auto* Result = Photograph(Copy.Get(), Portrait.Camera);
+	// 近景占满画面，给白发与高光留一档余量，避免暗背景把面部冲白。
+	auto* Result = Photograph(Copy.Get(), Portrait.Camera, FMath::Min(Exposure * .5f, .36f));
 	if (bOriginal)
 	{
 		Portrait.Original.Reset(Result);

@@ -272,7 +272,9 @@ namespace MMDEndfieldNativeProfile
             if (IsManagedParent(current)) return true;
             current = instance->Parent.Get();
         }
-        return IsManagedParent(current);
+        // 工作台材质只使用原生 Toon，参与旧灯光休眠，不加入风格专属的载荷绑定。
+        return IsManagedParent(current) || (IsValid(current)
+            && current->GetPathName().StartsWith(TEXT("/Ue5MMDTools/Resources/StudioToon/M_MMD_Studio_")));
     }
 
     bool IsLegacyMMDMaterial(const UMaterialInterface* material)

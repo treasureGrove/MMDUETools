@@ -85,7 +85,7 @@ Code:
 
 ---
 
-## 当前渲染架构（2026-11-10 按源码核对）
+## 当前渲染架构（2026-12-19 UTC 更新工作台与引擎适配表）
 
 渲染工作先读 [当前架构](MMD/Plugins/Ue5MMDTools/Docs/RENDERING_ARCHITECTURE.md) 和 [文档入口](MMD/Plugins/Ue5MMDTools/Docs/README.md)。本节替换了旧的“所有着色均为 Unlit + LightDataRT”摘要；旧摘要已失效。
 
@@ -95,8 +95,13 @@ Code:
 - 不透明／Masked 在 BasePass 写入 Substrate packed 材质缓冲，延迟逐灯读取，由 `TMMDEndfieldNativeBSDF.ush` 消费当前灯及原生 `FShadowTerms`。俗称“走 GBuffer”，实际为 Substrate packed 布局，不是新增插件 GBuffer RT。
 - GI／反射接入 `TMMDEndfieldNativeIndirect.ush` 的原生合成阶段。透明 Skin／附脸层走 Surface Forward inline payload，能力不等于不透明 GI，也不称 packed GBuffer 读回。
 - 当前共享 Backend `mmd-native-bsdf-v15-style-profiles`／Cooked协议15；Graph7、终末地Profile布局42、payload5／FaceData5／Frame1保持。终末地与暖暖共享原生入口，风格响应及 Profile 配方独立。
-- `MMDEndfieldNativeBackend.cpp` 通过多版本受支持签名表 `MMDEndfieldBackendEngineProfiles` 校验引擎版本与 11 份私有 shader SHA-1（当前登记 `UE 5.8.3 / CL58210709`）；在工程 Intermediate 的受校验 shader 副本上适配并映射虚拟路径，安装引擎文件不写入。失败须保留原生／兼容回退，不模糊匹配私有接口。
+- `MMDEndfieldNativeBackend.cpp` 的 `MMDEndfieldBackendEngineProfiles` 登记 `UE 5.8.3 / CL58210709` 和 `5.8.4 / CL58902052`。16 份 shader 必查 SHA-1，两份引擎 C++ 源码在存在时核对。只在工程 Intermediate 的受校验 shader 副本上适配并映射虚拟路径，安装引擎文件不写入。失败保留原生／兼容回退，不模糊匹配私有接口。
 - Substrate、原生父材质、自定义后端启用和 Profile 标记是不同条件；核对实际选材质路径，不只看预设名称或项目开关。完整说明见 [原生后端](MMD/Plugins/Ue5MMDTools/Docs/ENDFIELD_NATIVE_BACKEND.md)。
+
+### 工作台 Studio Toon
+
+- [一键试拍与导入验证](MMD/Plugins/Ue5MMDTools/Docs/STUDIO_LOOKS.md) 使用当前关卡、UE 方向光、CineCamera、Sequencer 和工作台自己的两个后处理体积。项目默认 Lumen，经典 PMX 导入仍走原有兼容材质。
+- `MMDStudioToonCommandlet` 维护 `Resources/StudioToon` 的原生 Substrate Toon 父材质、Profile 与实例。它们使用 UE 常规 Toon 响应，未接终末地／暖暖专用 payload。角色风格与 PMX 逐槽描边由 `UMMDStudioStyleState` 随组件保存，临时舞台预设仍由 `MMDStageLibrary` 管理。
 
 ### Reference／旧材质：仍保留 Unlit 兼容路径与按需休眠
 

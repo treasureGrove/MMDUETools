@@ -15,12 +15,16 @@ import uuid
 COMMANDS = {
     'asset.search': ('在已挂载的资产目录搜索名称和类型，目录默认 /Game，class_name 如 AnimSequence', 'folder filter class_name'),
     'scene.inspect': ('查看关卡对象与完整路径，可按名称或选中状态筛选', 'filter selected'),
+    'scene.studio': ('一键试拍。保留已有材质覆盖与调色，复用棚拍灯、背景及全身相机。无切镜时绑定当前主序列，可一步撤销', 'actor camera reuse'),
     'actor.spawn': ('放置角色蓝图、网格或舞台预设', 'asset! location'),
     'actor.select': ('选中关卡对象', 'actor!'),
     'actor.transform': ('修改世界坐标或旋转', 'actor location rotation'),
-    'light.rig': ('创建或调整 UE 三点灯组，preset 可用 portrait 或 sunset。换预设时传入上次三盏灯的路径以复用', 'actor preset location reuse'),
+    'light.rig': ('创建或调整三点灯组。studio 附无缝背景，用 reuse 指定三盏灯或用 reuse_level 复用当前层级唯一工作台灯组', 'actor preset location reuse reuse_level'),
+    'look.status': ('查看当前层级的工作台调色与光照设置', ''),
+    'look.apply': ('独立修改调色、强度或全局光照。只更新工作台体积，保留关卡原有后处理', 'preset strength quality'),
+    'look.reset': ('停用当前层级的工作台调色与光照覆盖', ''),
     'light.set': ('修改灯光强度、色温（1700 到 12000 K）或变换', 'actor intensity temperature location rotation'),
-    'camera.frame': ('给角色取景，shot 可用 full 或 portrait。camera 可指定之前创建的工作台电影机，keep_selection 为真时保留原选择', 'actor shot camera keep_selection'),
+    'camera.frame': ('给角色取景，shot 可用 full 或 portrait。camera 指定已有工作台电影机，reuse_level 复用当前层级唯一工作台相机，keep_selection 保留原选择', 'actor shot camera keep_selection reuse_level'),
     'camera.set': ('调整电影机焦距 lens 毫米、光圈 aperture 或手动对焦距离 focus 厘米', 'actor lens aperture focus'),
     'viewport.look': ('将未锁定的透视视口对齐到相机，game 控制游戏视图', 'actor game'),
     'viewport.capture': ('保存关卡透视视口 PNG 并返回本机路径', ''),
@@ -32,6 +36,9 @@ COMMANDS = {
     'sequence.audio': ('向序列添加 SoundBase 资产', 'asset! sequence'),
     'render.queue': ('将已保存的关卡和序列加入 Movie Render Queue，不启动渲染', 'sequence preset'),
     'material.list': ('查看角色材质槽', 'actor'),
+    'material.style': ('按部位给整位角色换风格，保留底图并随关卡保存。original 恢复换风格前的绑定', 'actor preset!'),
+    'material.outline': ('调整角色风格已接管的 PMX 描边，保留局部手调材质', 'actor preset!'),
+    'material.promote': ('将工作台风格内嵌实例另存为独立材质并绑定', 'actor slot!'),
     'material.parameters': ('列出材质槽可调整的标量和颜色', 'actor slot!'),
     'material.tune': ('保存独立实例并绑定到指定槽，value 为标量或线性 RGBA 数组', 'actor slot! parameter! value!'),
     'material.apply': ('应用材质，mode 为 parent 时保留贴图生成新实例，direct 直接替换', 'actor slot! material! mode same_role source_base_parameter base_parameter'),
@@ -145,6 +152,8 @@ def schema(action):
             spec = dict(oneOf=[dict(type='number', minimum=-10000, maximum=10000),
                                dict(type='array', items=dict(type='number', minimum=0, maximum=16),
                                     minItems=4, maxItems=4)])
+        elif name == 'strength' and action == 'look.apply':
+            spec = dict(type='number', minimum=0, maximum=1)
         elif name == 'frame':
             spec = dict(type='integer', minimum=-100000000, maximum=100000000)
         elif name in ('lens', 'aperture', 'focus'):
@@ -164,7 +173,7 @@ def schema(action):
                                                            'warmup': 600}.get(name, 2147483647))
             if name == 'fps':
                 spec['enum'] = [30, 60]
-        elif name in ('selected', 'game', 'keep_selection', 'parents_only', 'floor', 'show_bodies', 'show_joints', 'same_role', 'revert'):
+        elif name in ('selected', 'game', 'keep_selection', 'reuse_level', 'parents_only', 'floor', 'show_bodies', 'show_joints', 'same_role', 'revert'):
             spec = dict(type='boolean')
         else:
             spec = dict(type='string')
@@ -179,13 +188,23 @@ def schema(action):
         if name == 'shot':
             spec['enum'] = ['full', 'portrait']
         if action == 'light.rig' and name == 'preset':
-            spec['enum'] = ['portrait', 'sunset']
+            spec['enum'] = ['studio', 'portrait', 'sunset']
+        if action == 'look.apply' and name == 'preset':
+            spec['enum'] = ['none', 'daylight', 'sakura', 'sunset', 'neon', 'ink']
+        if action == 'look.apply' and name == 'quality':
+            spec['enum'] = ['level', 'draft', 'lumen', 'cinematic']
+        if action == 'material.style' and name == 'preset':
+            spec['enum'] = ['cel', 'pastel', 'nocturne', 'original']
+        if action == 'material.outline' and name == 'preset':
+            spec['enum'] = ['source', 'soft', 'ink', 'off']
         props[name] = spec
     return dict(type='object', properties=props, required=required, additionalProperties=False)
 
 
 def validate(action, args):
     contract = schema(action)
+    if action == 'look.apply' and (not args or (args.get('preset') == 'none' and 'strength' in args)):
+        raise ValueError('请指定调色预设、光照档位或强度。停用调色时请省略强度。')
     fields = contract['properties']
     extra = args.keys() - fields.keys()
     missing = set(contract['required']) - args.keys()

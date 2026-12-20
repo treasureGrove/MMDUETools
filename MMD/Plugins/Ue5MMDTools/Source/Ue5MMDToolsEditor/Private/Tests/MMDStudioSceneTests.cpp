@@ -5,6 +5,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageMaterialState.h"
+#include "Stage/MMDStudioStyleState.h"
 #include "Stage/MMDStageRenderPreset.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboButton.h"
@@ -145,9 +146,39 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 	if (!bSphereTest && !FParse::Param(FCommandLine::Get(), TEXT("MMDStudioCapture"))) return true;
 	if (bSphereTest && !TestEqual(TEXT("材质球测试需取消角色选择"), GEditor->GetSelectedActorCount(), 0)) return false;
 	IFileManager::Get().MakeDirectory(*Dir, true);
+	const float PanelHeight = bSphereTest || FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPortraitTest")) ? 1230.f : 680.f;
 	const auto Window = SNew(SWindow).Title(FText::FromString(TEXT("MMD Studio"))).AutoCenter(EAutoCenter::None)
-		.ScreenPosition(FVector2D(12,12)).ClientSize(FVector2D(420, 680)).MinHeight(680.f)[Panel];
+		.ScreenPosition(FVector2D(12,12)).ClientSize(FVector2D(420, PanelHeight)).MinHeight(PanelHeight)[Panel];
 	ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Window](){ FSlateApplication::Get().AddWindow(Window); }));
+	const bool bStyleClicks = FParse::Param(FCommandLine::Get(), TEXT("MMDStudioStyleClicks"));
+	if (bStyleClicks)
+	{
+		if (!TestTrue(TEXT("只在独立离屏试拍会话中测试按钮"), FApp::IsUnattended()
+			&& (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioLookFrames"))
+				|| FParse::Param(FCommandLine::Get(), TEXT("MMDStudioTrialShot"))) && !bSphereTest)) return false;
+		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+		{
+			AActor* Target = GEditor->GetSelectedActors()->GetTop<AActor>();
+			if (!TestNotNull(TEXT("试拍当前选中角色"), Target)) return;
+			for (const auto* Tag : {TEXT("scene.studio"),TEXT("camera.frame.portrait"),TEXT("light.rig.portrait"),
+				TEXT("light.rig.studio"),TEXT("look.quality.draft"),TEXT("look.quality.cinematic"),
+				TEXT("look.preset.neon"),TEXT("look.preset.sakura")})
+			{
+				const auto Button = FindStudioButton(Panel, Tag);
+				if (!TestTrue(Tag, Button && Button->IsEnabled() && !Button->GetCachedGeometry().GetLocalSize().IsNearlyZero())) return;
+				Button->SimulateClick();
+			}
+			UWorld* World = GEditor->GetEditorWorldContext().World();
+			int32 Lights = 0, Cameras = 0;
+			for (TActorIterator<ADirectionalLight> It(World); It; ++It) ++Lights;
+			for (TActorIterator<ACineCameraActor> It(World); It; ++It) ++Cameras;
+			TestTrue(TEXT("工作台重新打开后复用原灯组与相机"), Lights == 3 && Cameras == 1 && Target->IsSelected());
+			FJsonObject Args, Result;
+			FString Error;
+			TestTrue(TEXT("面板切换调色与光照档位"), MMDStudio::Execute(TEXT("look.status"), Args, Result, Error)
+				&& Result.GetStringField(TEXT("quality")) == TEXT("cinematic") && Result.GetStringField(TEXT("preset")) == TEXT("sakura"));
+		}, .5f));
+	}
 	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 	{
 		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
@@ -190,15 +221,16 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 			if (HasAnyErrors()) return true;
 			FStudioPortraits Tiles;
 			Tiles.Find(Panel);
-			const int32 Expected = bToon ? 2 : 8;
+			const int32 Expected = bToon ? 5 : 24;
 			if (Tiles.Count != Expected || Tiles.Photos.Num() != Expected) return false;
-			const int32 ExpectedComparisons = bSelected ? Expected : (bSphereTest ? 0 : 1);
+			const int32 Faces = bSphereTest || bToon ? 0 : 3;
+			const int32 ExpectedComparisons = bSelected ? Expected : Faces;
 			if (Tiles.Comparisons.Num() < ExpectedComparisons) return false;
 			TestEqual(TEXT("悬停角色对照数量"), Tiles.Comparisons.Num(), ExpectedComparisons);
-			TestEqual(TEXT("材质球实拍数量"), Tiles.Spheres.Num(), bSphereTest || bToon ? Expected : Expected - 1);
+			TestEqual(TEXT("材质球实拍数量"), Tiles.Spheres.Num(), Expected - Faces);
 			if (bToon)
 			{
-				TestTrue(TEXT("卡通分类只含柔和卡通和通用动画"), Tiles.Photos.Contains(TEXT("M_MMD_ReferenceToon"))
+				TestTrue(TEXT("卡通分类保留旧材质并含新原生材质"), Tiles.Photos.Contains(TEXT("MI_Studio_Cel_Opaque")) && Tiles.Photos.Contains(TEXT("M_MMD_ReferenceToon"))
 					&& Tiles.Photos.Contains(TEXT("M_MMD_UniversalAnimeToon")));
 			}
 			else if (!bSphereTest)
@@ -221,6 +253,29 @@ bool FMMDStudioPanelTest::RunTest(const FString&)
 		if (bSphereTest && Index != 1) continue;
 		ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([Pages, Index](){ Pages->SetActiveWidgetIndex(Index); }));
 		const bool bPortraitTest = Index == 1 && !bSphereTest && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPortraitTest"));
+		if (Index == 1 && bStyleClicks)
+		{
+			ADD_LATENT_AUTOMATION_COMMAND(FDelayedFunctionLatentCommand([this, Panel]()
+			{
+				const auto Button = FindStudioButton(Panel, TEXT("material.style.pastel"));
+				if (!TestTrue(TEXT("材质页可整角换装"), Button && Button->IsEnabled())) return;
+				Button->SimulateClick();
+				auto* Actor = GEditor->GetSelectedActors()->GetTop<AActor>();
+				auto* Mesh = Actor ? Actor->FindComponentByClass<USkeletalMeshComponent>() : nullptr;
+				auto* State = Mesh ? Mesh->GetAssetUserData<UMMDStudioStyleState>() : nullptr;
+				TestTrue(TEXT("选中角色已换为柔彩"), State && State->Preset == TEXT("pastel"));
+				if (State && !State->Outline.IsNone())
+				{
+					for (const auto* Tag : {TEXT("material.outline.ink"), TEXT("material.outline.soft")})
+					{
+						const auto Outline = FindStudioButton(Panel, Tag);
+						if (!TestTrue(Tag, Outline && Outline->IsEnabled() && Outline->GetVisibility().IsVisible())) return;
+						Outline->SimulateClick();
+					}
+					TestTrue(TEXT("面板已切回柔线"), State->Outline == TEXT("soft"));
+				}
+			}, .25f));
+		}
 		if (bPortraitTest || bSphereTest) WaitForPhotos(false);
 		if (Index == 2 && FParse::Param(FCommandLine::Get(), TEXT("MMDStudioClickTest")))
 		{

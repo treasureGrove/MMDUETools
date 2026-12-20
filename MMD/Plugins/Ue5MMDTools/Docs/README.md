@@ -2,7 +2,9 @@
 
 从 **窗口 → MMD Studio 制作工作台** 或关卡编辑器工具栏打开[工作台](MMD_STUDIO_WORKBENCH.md)。控制台命令 `MMD.Studio` 和 `MMD.OpenPanel` 也会打开同一个可停靠面板。工作台和[本机 CLI / MCP](MMD_STUDIO_WORKBENCH.md#让-ai-操作当前编辑器) 共用 UE 当前关卡和视口，不另开 Scene 视口。
 
-在[场景页](MMD_STUDIO_WORKBENCH.md#场景)先拖入角色，再拖入动作。新导入的 PMX 默认使用 [MMD 经典材质](Screenshots/2026-12-14-mmd-standard/README.md)，通过 LightDataRT 与 MMDShadowMapRT 读取 UE 场景灯光和阴影。已有资产保留原有材质。
+在[场景页](MMD_STUDIO_WORKBENCH.md#场景)把一个 PMX 和一个 VMD 一起拖入，选中角色点**一键试拍**。也可分开导入。单独导入仍默认使用 [MMD 经典材质](Screenshots/2026-12-14-mmd-standard/README.md)，通过 LightDataRT 和 MMDShadowMapRT 读取灯光与阴影。
+
+[试拍与画面设置](STUDIO_LOOKS.md) 介绍全身构图、棚拍灯、三套角色风格、24 张材质卡、PMX 描边、Lumen 和五种调色。可查看[关卡实拍与导入耗时](Screenshots/2026-12-19-studio-looks/README.md)。
 
 渲染先读[当前架构](RENDERING_ARCHITECTURE.md)。终末地 V2 已使用 Substrate packed 材质缓冲与原生逐灯后端；Reference／旧材质的 Unlit 兼容路径单独存在。不要把其中一条路径泛化为全插件现状。
 

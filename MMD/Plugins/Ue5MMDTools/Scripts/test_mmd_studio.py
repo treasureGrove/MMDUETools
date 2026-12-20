@@ -39,6 +39,17 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(studio.active_session(self.root, os.getpid()), target)
 
     def test_parameter_types(self):
+        studio.validate('light.rig', {'preset': 'studio'})
+        studio.validate('look.status', {})
+        studio.validate('look.apply', {'preset': 'neon', 'quality': 'lumen', 'strength': .65})
+        studio.validate('look.apply', {'quality': 'draft'})
+        studio.validate('look.reset', {})
+        studio.validate('material.style', {'preset': 'cel'})
+        studio.validate('scene.studio', {})
+        studio.validate('light.rig', {'preset': 'studio', 'reuse_level': True})
+        studio.validate('camera.frame', {'reuse_level': True})
+        studio.validate('material.outline', {'preset': 'off'})
+        studio.validate('material.promote', {'slot': 0})
         studio.validate('light.rig', {'reuse': ['key', 'fill', 'rim'], 'preset': 'sunset'})
         studio.validate('camera.frame', {'camera': 'cine', 'keep_selection': False})
         studio.validate('physics.joint', {'index': 3, 'spring_rotation': [1, 1, 2]})
@@ -46,6 +57,13 @@ class StudioTests(unittest.TestCase):
         studio.validate('material.tune', {'slot': 1, 'parameter': 'Tint', 'value': [1, 1, .3, 1]})
         studio.validate('material.restore', {})
         for action, args in [('light.set', {'temperature': 1}), ('scene.inspect', {'selected': 0}),
+                             ('look.apply', {}), ('look.apply', {'quality': 'ultra'}),
+                             ('look.apply', {'strength': 2}), ('look.apply', {'strength': True}),
+                             ('look.apply', {'preset': 'none', 'strength': .2}),
+                             ('look.reset', {'preset': 'ink'}), ('material.style', {'preset': 'bad'}),
+                             ('material.promote', {}), ('material.style', {}),
+                             ('material.outline', {'preset': 'cel'}),
+                             ('scene.studio', {'reuse': []}), ('light.rig', {'reuse_level': 'true'}),
                              ('material.restore', {'slot': 0}),
                              ('light.rig', {'reuse': ['key']}), ('camera.frame', {'keep_selection': 1}),
                              ('material.apply', {'slot': 1}), ('physics.body', {'index': True}),

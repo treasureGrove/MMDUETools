@@ -1,6 +1,6 @@
 # 终末地原生着色后端
 
-源码核对日期：2026-11-10。适用引擎：通过 `MMDEndfieldBackendEngineProfiles` 表校验受支持引擎版本（当前登记 `UE 5.8.3 / CL58210709`）。跨路径总览见[当前渲染架构](RENDERING_ARCHITECTURE.md)。
+2026-12-19 UTC 更新。通过 `MMDEndfieldBackendEngineProfiles` 校验引擎版本，当前登记 `UE 5.8.3 / CL58210709` 和 `UE 5.8.4 / CL58902052`。两个版本的 16 份必需 shader 与可选 ToonProfile.cpp 校验值相同，可选 SubstrateTranslatorCommon.cpp 分别登记。这里的文件签名数量与下文 11 个适配点是两项统计。跨路径总览见[当前渲染架构](RENDERING_ARCHITECTURE.md)。
 
 当前共享后端为 `mmd-native-bsdf-v15-style-profiles`／Cooked协议15，Graph7、终末地Profile布局42、payload5、FaceData5、Frame1保持。暖暖使用独立Profile风格标记和响应，终末地现有分支保留。[v15本日Editor及终末地回归](Screenshots/2026-10-19-infinity-nikki-native/README.md)与下面的v14历史范围分开记录；不以旧结果宣称新版发行验收。
 

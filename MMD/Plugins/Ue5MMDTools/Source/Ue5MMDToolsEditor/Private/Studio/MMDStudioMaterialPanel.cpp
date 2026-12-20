@@ -1,6 +1,7 @@
 #include "Studio/MMDStudioMaterials.h"
 #include "Studio/MMDStudioMaterialPortrait.h"
 #include "Studio/MMDStudioMaterialLibrary.h"
+#include "Studio/MMDStudioToonLibrary.h"
 #include "Studio/MMDStudioMaterialPack.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -12,13 +13,16 @@
 #include "Editor/MMDMaterialPickerMode.h"
 #include "EditorModeManager.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/TextureCube.h"
 #include "IContentBrowserSingleton.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "PropertyCustomizationHelpers.h"
+#include "PreviewScene.h"
 #include "SAssetDropTarget.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageMaterialState.h"
+#include "Stage/MMDStudioStyleState.h"
 #include "Styling/StyleColors.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Widgets/SCompoundWidget.h"
@@ -42,8 +46,6 @@
 
 namespace MMDStudioMaterials
 {
-enum class EMaterialGroup : uint8 { All, General, Toon, Face, Eye, Alpha };
-
 static EMaterialGroup MaterialGroup(const FString& Name, const FString& BlendMode = FString())
 {
 	// 按词匹配，避免将 Surface 归进 Face。只读注册表，不加载项目库里的材质。
@@ -54,8 +56,11 @@ static EMaterialGroup MaterialGroup(const FString& Name, const FString& BlendMod
 	Tokens.ParseIntoArrayWS(Words);
 	if (Words.Contains(TEXT("eye")) || Words.Contains(TEXT("eyes")) || Words.Contains(TEXT("iris")) || Name.Contains(TEXT("眼")) || Name.Contains(TEXT("瞳")))
 		return EMaterialGroup::Eye;
-	if (Words.Contains(TEXT("face")) || Words.Contains(TEXT("facial")) || Name.Contains(TEXT("脸")) || Name.Contains(TEXT("顔")) || Name.Contains(TEXT("面部")))
+	if (Words.Contains(TEXT("face")) || Words.Contains(TEXT("skin")) || Words.Contains(TEXT("facial")) || Name.Contains(TEXT("肌")) || Name.Contains(TEXT("脸")) || Name.Contains(TEXT("顔")) || Name.Contains(TEXT("面部")))
 		return EMaterialGroup::Face;
+	if (Words.Contains(TEXT("hair")) || Name.Contains(TEXT("头发")) || Name.Contains(TEXT("发丝")) || Name.Contains(TEXT("髪"))) return EMaterialGroup::Hair;
+	if (Words.Contains(TEXT("cloth")) || Words.Contains(TEXT("fabric")) || Name.Contains(TEXT("布")) || Name.Contains(TEXT("缎"))) return EMaterialGroup::Cloth;
+	if (Words.Contains(TEXT("metal")) || Words.Contains(TEXT("gem")) || Name.Contains(TEXT("金属")) || Name.Contains(TEXT("饰"))) return EMaterialGroup::Metal;
 	if (Words.Contains(TEXT("toon")) || Words.Contains(TEXT("anime")) || Name.Contains(TEXT("卡通")) || Name.Contains(TEXT("动画")))
 		return EMaterialGroup::Toon;
 	if (Words.Contains(TEXT("transparent")) || Words.Contains(TEXT("translucent")) || Words.Contains(TEXT("masked")) || Words.Contains(TEXT("alpha"))
@@ -79,7 +84,7 @@ struct FMaterialTile
 };
 using FMaterialItem = TSharedPtr<FMaterialTile>;
 
-// 常用页只展示有缩略图、支持角色底图的父材质，按使用场景排列。
+// 同一配方只展示一张色卡，按源槽的混合模式选择对应实例。
 static TArray<FMaterialItem> RecommendedMaterials(IAssetRegistry& Registry)
 {
 	struct FPreset { const TCHAR* Name; FText Label; };
@@ -94,6 +99,12 @@ static TArray<FMaterialItem> RecommendedMaterials(IAssetRegistry& Registry)
 		{ TEXT("M_MMD_Base_Masked"), LOCTEXT("Masked", "遮罩") }
 	};
 	TArray<FMaterialItem> Items;
+	for (const auto& Recipe : Toon::Recipes())
+	{
+		FAssetData Asset = Registry.GetAssetByObjectPath(FSoftObjectPath(Toon::InstancePath(Recipe, BLEND_Opaque)));
+		if (Asset.IsValid() && Asset.IsInstanceOf(UMaterialInterface::StaticClass()))
+			Items.Add(MakeShared<FMaterialTile>(FMaterialTile{ MoveTemp(Asset), FText::FromString(Recipe.Label), Recipe.Group }));
+	}
 	for (const FPreset& Preset : Presets)
 	{
 		const FString Path = FString::Printf(TEXT("/Ue5MMDTools/Resources/MaterialInstance/%s.%s"), Preset.Name, Preset.Name);
@@ -110,13 +121,15 @@ public:
 	SLATE_BEGIN_ARGS(SMaterialPanel) {}
 	SLATE_END_ARGS()
 
-	void Construct(const FArguments& Args)
+	void Construct(const FArguments& Args, TWeakPtr<SScrollBox> Host)
 	{
 		ChildSlot
 		[
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 4)
 			[SAssignNew(Heading, STextBlock).AutoWrapText(true)]
+			+ SVerticalBox::Slot().AutoHeight()[StyleBar(false)]
+			+ SVerticalBox::Slot().AutoHeight()[StyleBar(true)]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SButton).Tag(TEXT("MMDStudio.Restore"))
 				.Text_Lambda([this](){ return IsOldMeshPreset() ? LOCTEXT("ClearOld", "清理旧网格预设") : LOCTEXT("Restore", "恢复角色原材质"); })
@@ -143,10 +156,23 @@ public:
 							})]
 							.MenuContent()[SNew(SBox).MinDesiredWidth(240).MaxDesiredHeight(310)[SAssignNew(Slots, SScrollBox)]]]
 						+ SHorizontalBox::Slot().AutoWidth().Padding(4, 0)
-						[SNew(SButton).Text(LOCTEXT("Edit", "编辑")).IsEnabled_Lambda([this]() { return HasSlot(); })
-							.ToolTipText(LOCTEXT("EditTip", "打开当前材质资产。共享资产的修改会影响其他使用者。"))
+						[SNew(SButton).Text_Lambda([this]() { return IsInline() ? LOCTEXT("Promote", "另存编辑") : LOCTEXT("Edit", "编辑"); })
+							.IsEnabled_Lambda([this]() { return HasSlot(); })
+							.ToolTipText(LOCTEXT("EditTip", "打开当前材质。整角风格的内嵌实例会先另存为独立资产，编辑其他共享资产会影响其使用者。"))
 							.OnClicked_Lambda([this]()
 							{
+								if (IsInline() && IsCurrentTarget())
+								{
+									FJsonObject Request, Result;
+									FString Error;
+									Request.SetNumberField(TEXT("slot"), Picked);
+									if (!MMDStudioMaterials::Execute(TEXT("material.promote"), Request, Result, Error))
+									{
+										Status->SetText(FText::FromString(Error));
+										return FReply::Handled();
+									}
+									RefreshSlots();
+								}
 								UMaterialInterface* Asset = HasSlot() ? Target->GetMaterial(Picked) : nullptr;
 								if (Asset && Asset->IsAsset() && GEditor) GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Asset);
 								else Status->SetText(LOCTEXT("Transient", "当前槽为空或使用临时材质。"));
@@ -203,7 +229,12 @@ public:
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 4)
 			[SAssignNew(EmptyText, STextBlock).AutoWrapText(true)]
 			+ SVerticalBox::Slot().AutoHeight()
-			[SNew(SBox).HeightOverride(234.f)
+			[SNew(SBox).HeightOverride_Lambda([Host]()
+				{
+					const auto Scroll = Host.Pin();
+					const float Height = Scroll ? Scroll->GetCachedGeometry().GetLocalSize().Y : 0.f;
+					return FOptionalSize(116.f * FMath::Clamp(FMath::FloorToInt((Height - 310.f) / 116.f), 3, 6) + 2.f);
+				})
 				[SAssignNew(Library, STileView<FMaterialItem>)
 					.ListItemsSource(&VisibleItems).ItemWidth(94.f).ItemHeight(116.f)
 					.SelectionMode(ESelectionMode::Multi).OnGenerateTile(this, &SMaterialPanel::MakeTile)
@@ -376,10 +407,13 @@ private:
 				})[SNew(STextBlock).Text(Name)]];
 		};
 		Add(EMaterialGroup::All, TEXT("MMDStudio.Filter.All"), LOCTEXT("All", "全部"));
-		Add(EMaterialGroup::General, TEXT("MMDStudio.Filter.General"), LOCTEXT("General", "通用"));
 		Add(EMaterialGroup::Toon, TEXT("MMDStudio.Filter.Toon"), LOCTEXT("Toon", "卡通"));
-		Add(EMaterialGroup::Face, TEXT("MMDStudio.Filter.Face"), LOCTEXT("Face", "脸部"));
+		Add(EMaterialGroup::Face, TEXT("MMDStudio.Filter.Face"), LOCTEXT("FaceSkin", "脸部与肌肤"));
+		Add(EMaterialGroup::Hair, TEXT("MMDStudio.Filter.Hair"), LOCTEXT("Hair", "发丝"));
+		Add(EMaterialGroup::Cloth, TEXT("MMDStudio.Filter.Cloth"), LOCTEXT("Cloth", "布料"));
+		Add(EMaterialGroup::Metal, TEXT("MMDStudio.Filter.Metal"), LOCTEXT("Metal", "金属与饰品"));
 		Add(EMaterialGroup::Eye, TEXT("MMDStudio.Filter.Eye"), LOCTEXT("Eye", "眼睛"));
+		Add(EMaterialGroup::General, TEXT("MMDStudio.Filter.General"), LOCTEXT("General", "通用"));
 		Add(EMaterialGroup::Alpha, TEXT("MMDStudio.Filter.Alpha"), LOCTEXT("Alpha", "透明与遮罩"));
 	}
 
@@ -480,7 +514,19 @@ private:
 			const int32 Slot = HasSlot() ? Picked : INDEX_NONE;
 			FJsonObject Request;
 			BuildRequest(Request, Slot, &Asset);
-			Tile->Render(Component, Slot, Frames, Request);
+			// 材质球共享固定光源，角色对照使用真实关卡，预览场景按需建立一次。
+			if (!SwatchScene)
+			{
+				SwatchScene = MakeUnique<FPreviewScene>(FPreviewScene::ConstructionValues()
+					.SetCreatePhysicsScene(false).SetTransactional(false).SetForceMipsResident(false)
+					.SetLightRotation(FRotator(-40, 3, 0)).SetLightBrightness(2.25f).SetSkyBrightness(.53f));
+				if (auto* Sky = LoadObject<UTextureCube>(nullptr, TEXT("/Engine/MapTemplates/Sky/DaylightAmbientCubemap.DaylightAmbientCubemap"), nullptr, LOAD_Quiet | LOAD_NoWarn))
+				{
+					SwatchScene->SetSkyCubemap(Sky);
+					SwatchScene->UpdateCaptureContents();
+				}
+			}
+			Tile->Render(SwatchScene->GetWorld(), Component, Slot, Frames, Request);
 			break;
 		}
 	}
@@ -520,6 +566,78 @@ private:
 			Args.SetStringField(TEXT("source_base_parameter"), From->GetText().ToString().TrimStartAndEnd());
 			Args.SetStringField(TEXT("base_parameter"), To->GetText().ToString().TrimStartAndEnd());
 		}
+	}
+
+	bool IsInline() const
+	{
+		auto* Material = HasSlot() ? Target->GetMaterial(Picked) : nullptr;
+		return Material && Material->GetOuter() == Target.Get() && Target->GetAssetUserData<UMMDStudioStyleState>();
+	}
+
+	TSharedRef<SWidget> StyleBar(bool bOutline)
+	{
+		const auto Bar = SNew(SHorizontalBox).Visibility_Lambda([this, bOutline]()
+		{
+			if (!Target.IsValid() || Snapshot.IsValid()) return EVisibility::Collapsed;
+			auto* State = Target->GetAssetUserData<UMMDStudioStyleState>();
+			if (bOutline && (!State || State->Outline.IsNone() || State->SourceMesh != Target->GetSkeletalMeshAsset())) return EVisibility::Collapsed;
+			return EVisibility::Visible;
+		});
+		Bar->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,6,0)
+			[SNew(STextBlock).Text(bOutline ? LOCTEXT("Outline", "角色描边") : LOCTEXT("Style", "角色风格"))
+				.Font(FAppStyle::GetFontStyle("NormalFontBold"))];
+		const FString Action = bOutline ? TEXT("material.outline") : TEXT("material.style");
+		const auto Button = [this, Bar, Action, bOutline](FString Id, const TCHAR* Name, const TCHAR* Description)
+		{
+			Bar->AddSlot().FillWidth(1).Padding(1, 3)[SNew(SButton).Tag(FName(*(Action + TEXT(".") + Id)))
+				.ContentPadding(FMargin(1,5)).HAlign(HAlign_Center)
+				.Text(FText::FromString(Name)).ToolTipText(FText::FromString(Description))
+				.IsEnabled_Lambda([this, Id](){ return Id != TEXT("original") || (Target.IsValid() && Target->GetAssetUserData<UMMDStudioStyleState>()); })
+				.ButtonColorAndOpacity_Lambda([this, Id, bOutline]()
+				{
+					auto* State = Target.IsValid() ? Target->GetAssetUserData<UMMDStudioStyleState>() : nullptr;
+					return FSlateColor(State && (bOutline ? State->Outline : State->Preset) == FName(*Id) ? FLinearColor(.08f,2.5f,7.f) : FLinearColor::White);
+				})
+				.OnClicked_Lambda([this, Id, Action, bOutline]()
+				{
+					if (!IsCurrentTarget()) { RefreshSlots(); return FReply::Handled(); }
+					FJsonObject Args, Result;
+					FString Error;
+					Args.SetStringField(TEXT("preset"), Id);
+					if (!MMDStudioMaterials::Execute(Action, Args, Result, Error))
+						Status->SetText(FText::FromString(Error));
+					else if (bOutline)
+					{
+						Status->SetText(FText::Format(LOCTEXT("OutlineCount","已更新 {0} 个描边槽 · Ctrl+Z 撤销"),
+							FText::AsNumber(int32(Result.GetNumberField(TEXT("changed"))))));
+						ResetPortraits();
+					}
+					else
+					{
+						const int32 Count = int32(Result.GetNumberField(TEXT("changed")));
+						const int32 Skipped = Result.GetArrayField(TEXT("skipped")).Num();
+						FString Message = FString::Printf(TEXT("已更新 %d 个槽 · 随关卡保存 · Ctrl+Z 撤销"), Count);
+						if (Skipped) Message += FString::Printf(TEXT(" · 跳过 %d 个不兼容槽"), Skipped);
+						Status->SetText(FText::FromString(Message));
+						ResetPortraits(true);
+						RefreshSlots();
+					}
+					return FReply::Handled();
+				})];
+		};
+		if (bOutline)
+		{
+			Button(TEXT("source"), TEXT("原始"), TEXT("使用原本的 PMX 描边颜色与宽度。"));
+			Button(TEXT("soft"), TEXT("柔线"), TEXT("按部位配色，线宽随透视距离补偿。"));
+			Button(TEXT("ink"), TEXT("墨线"), TEXT("使用更深更粗的轮廓。"));
+			Button(TEXT("off"), TEXT("关闭"), TEXT("隐藏工作台管理的 PMX 描边。"));
+		}
+		else
+		{
+			for (const auto& Style : Toon::Styles()) Button(Style.Id, Style.Label, Style.Description);
+			Button(TEXT("original"), TEXT("原材质"), TEXT("恢复换风格前的材质与描边，保留之后手动替换的槽。"));
+		}
+		return Bar;
 	}
 
 	bool IsCurrentTarget() const
@@ -626,7 +744,7 @@ private:
 			}
 			for (int32 Index = 0; Index < Count; ++Index)
 			{
-				const EMMDMaterialRole Role = UMMDStageLibrary::GetResolvedCharacterMaterialRole(Component, Index);
+				const EMMDMaterialRole Role = Toon::ResolveRole(Component, Index);
 				Labels.Add(FText::FromString(FString::Printf(TEXT("%d  %s · %s"), Index, *Current->GetMaterials()[Index].MaterialSlotName.ToString(),
 					*StaticEnum<EMMDMaterialRole>()->GetDisplayNameTextByValue(static_cast<int64>(Role)).ToString())));
 				Slots->AddSlot().Padding(0, 1)[MakeRow(Index)];
@@ -654,9 +772,10 @@ private:
 		}
 		else
 		{
-			const FString Hint = HasSlot() ? TEXT("悬停对比，双击或拖放应用") : TEXT("浏览材质球，选部位后悬停试用");
-			Heading->SetText(FText::FromString(Component->GetOwner()->GetActorLabel() + TEXT("  ·  ") + Hint));
-			Heading->SetToolTipText(FText::FromString(HasSlot() ? GetNameSafe(Component->GetMaterial(Picked)) : FString()));
+			const FString Hint = HasSlot() ? TEXT("悬停对比，双击应用") : TEXT("选择部位后悬停试用");
+			const FString Name = Component->GetOwner()->GetActorLabel();
+			Heading->SetText(FText::FromString((Name.Len() > 22 ? Name.Left(21) + TEXT("…") : Name) + TEXT("  ·  ") + Hint));
+			Heading->SetToolTipText(FText::FromString(HasSlot() ? Name + TEXT(" · ") + GetNameSafe(Component->GetMaterial(Picked)) : Name));
 		}
 	}
 
@@ -674,6 +793,7 @@ private:
 	TSharedPtr<STileView<FMaterialItem>> Library;
 	TSharedPtr<SSearchBox> Search;
 	TSharedPtr<SWrapBox> Filters;
+	TUniquePtr<FPreviewScene> SwatchScene;
 	EMaterialGroup ActiveGroup = EMaterialGroup::All;
 	TSharedPtr<STextBlock> EmptyText;
 	bool bRecommended = true;
@@ -692,7 +812,9 @@ private:
 
 TSharedRef<SWidget> MakePanel()
 {
-	return SNew(SScrollBox) + SScrollBox::Slot().Padding(12)[SNew(SMaterialPanel)];
+	const auto Host = SNew(SScrollBox);
+	Host->AddSlot().Padding(12)[SNew(SMaterialPanel, TWeakPtr<SScrollBox>(Host))];
+	return Host;
 }
 }
 
@@ -703,15 +825,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDStudioMaterialLibraryTest, "Ue5MMDTools.Stu
 bool FMMDStudioMaterialLibraryTest::RunTest(const FString& Parameters)
 {
 	const auto Items = MMDStudioMaterials::RecommendedMaterials(IAssetRegistry::GetChecked());
-	TestEqual(TEXT("常用库可直接读取八个内置父材质"), Items.Num(), 8);
+	TestEqual(TEXT("常用库包含原有八项和十六个原生风格"), Items.Num(), 24);
 	if (Items.Num() < 2) return false;
-	TestEqual(TEXT("首选经典 MMD"), Items[0]->Asset.AssetName, FName(TEXT("M_MMDStandard_Opaque")));
-	TestEqual(TEXT("透明版紧邻不透明版"), Items[1]->Asset.AssetName, FName(TEXT("M_MMDStandard_Translucent")));
+	TestEqual(TEXT("首选二阶赛璐璐"), Items[0]->Asset.AssetName, FName(TEXT("MI_Studio_Cel_Opaque")));
 	TSet<FSoftObjectPath> Paths;
 	for (const auto& Item : Items)
 	{
 		Paths.Add(Item->Asset.GetSoftObjectPath());
-		TestTrue(TEXT("缩略图指向有显示名的父材质"), !Item->Label.IsEmpty() && Item->Asset.IsInstanceOf(UMaterial::StaticClass()));
+		TestTrue(TEXT("缩略图指向有显示名的材质"), !Item->Label.IsEmpty() && Item->Asset.IsInstanceOf(UMaterialInterface::StaticClass()));
 	}
 	TestEqual(TEXT("每个入口使用独立资产"), Paths.Num(), Items.Num());
 	using namespace MMDStudioMaterials;
@@ -721,13 +842,16 @@ bool FMMDStudioMaterialLibraryTest::RunTest(const FString& Parameters)
 		for (const auto& Item : Items) if (Item->Matches(Group, Query)) ++Matches;
 		return Matches;
 	};
-	TestEqual(TEXT("全部保留八个入口"), Count(EMaterialGroup::All), 8);
+	TestEqual(TEXT("旧材质仍可搜索"), Count(EMaterialGroup::All, TEXT("M_MMDStandard_")), 2);
 	TestEqual(TEXT("普通材质"), Count(EMaterialGroup::General), 2);
-	TestEqual(TEXT("卡通父材质"), Count(EMaterialGroup::Toon), 2);
+	TestEqual(TEXT("卡通"), Count(EMaterialGroup::Toon), 5);
 	TestEqual(TEXT("卡通分类内中文搜索"), Count(EMaterialGroup::Toon, TEXT("柔和")), 1);
 	TestEqual(TEXT("分类与资产名搜索取交集"), Count(EMaterialGroup::Face, TEXT("Eye")), 0);
-	TestEqual(TEXT("脸部"), Count(EMaterialGroup::Face), 1);
-	TestEqual(TEXT("眼睛"), Count(EMaterialGroup::Eye), 1);
+	TestEqual(TEXT("脸部"), Count(EMaterialGroup::Face), 3);
+	TestEqual(TEXT("发丝"), Count(EMaterialGroup::Hair), 2);
+	TestEqual(TEXT("布料"), Count(EMaterialGroup::Cloth), 3);
+	TestEqual(TEXT("金属和饰品"), Count(EMaterialGroup::Metal), 5);
+	TestEqual(TEXT("眼睛"), Count(EMaterialGroup::Eye), 2);
 	TestEqual(TEXT("半透明与遮罩"), Count(EMaterialGroup::Alpha), 2);
 	TestTrue(TEXT("项目库识别混合模式"), MaterialGroup(TEXT("MI_Window"), TEXT("BLEND_Translucent")) == EMaterialGroup::Alpha);
 	TestTrue(TEXT("项目库避免部分词误判"), MaterialGroup(TEXT("M_Surface")) == EMaterialGroup::General);

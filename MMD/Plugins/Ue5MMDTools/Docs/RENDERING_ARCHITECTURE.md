@@ -1,16 +1,24 @@
 # 当前渲染架构
 
-源码核对日期：2026-11-10。本文是渲染路径的总入口；历史截图与测试结果保留各自实际日期，不代表本日重测。
+工作台与引擎适配表于 2026-12-19 UTC 更新，其余路径沿用 2026-11-10 源码核对。历史截图与测试结果保留各自实际日期。
 
-## 2026-12-14 工作台与渲染路径
+## 当前工作台与渲染路径
 
 [MMD Studio](MMD_STUDIO_WORKBENCH.md) 在当前关卡创建可编辑的 UE 方向光和电影摄像机，通过 Sequencer 组织镜头并向 MRQ 添加任务。编辑器入口在 `Source/Ue5MMDToolsEditor/Private/Studio/`。灯组保留关卡已有照明，请检查叠加后的曝光。渲染后端与 shader 协议沿用下文。
 
-工作台按组件的材质槽应用材质或创建独立实例。原生灯光对象本身并不能保证所有材质进入原生逐灯后端。换父材质时会尝试迁移底图等兼容参数，完整风格仍要经过 `MMDStageLibrary` 的选材、Profile 和 Face 绑定。检查时以实际绑定和后端状态为准。
+工作台[试拍与材质库](STUDIO_LOOKS.md)分三条路径。判断时看实际父材质、Profile 和后端状态。
+
+- **经典 PMX** 是单独导入的默认值。Unlit 兼容材质仍依赖下文的灯光数据与阴影 RT。
+- **Studio Toon** 由 [MMDStudioToonCommandlet](../Source/Ue5MMDToolsEditor/Private/Editor/MMDStudioToonCommandlet.cpp) 创建 3 个原生 Substrate Toon 父材质、16 个普通 Toon Profile 和 48 个对应实例。[TMMDStudioSurface.usf](../Shaders/TMMDShader/TMMDStudioSurface.usf) 只准备底色、饱和度与基于几何的边缘反光。明暗、阴影和高光交给 UE Toon。没有终末地或暖暖的专用标记及 payload。半透明走自己的表面渲染路径。旧光照按需休眠识别这些父材质，但不会把它们送进终末地的专用 BSDF。
+- **终末地 V2 和暖暖** 的完整风格仍经 `MMDStageLibrary` 选材，绑定专用 Profile 和 Face 数据。不能靠换一个槽的父材质代替整个流程。
+
+工作台整角风格是组件内嵌的材质实例，`UMMDStudioStyleState` 保存来源和当前覆盖，也记录由工作台接管的 PMX overlay。启用时沿用原 PMX 几何膨胀与顶点边线倍率。Actor 重建和 BeginPlay 按当前状态恢复。关卡已存在的后处理与灯光保留，工作台只在自己的两个全局体积内设置 GI／反射和调色。
+
+宿主 `DefaultEngine.ini` 保留 GI 及反射方式 1，启用网格距离场、Lumen 细节追踪以及硬件可用时的光追，开启 Substrate、逐灯 Toon、adaptive 格式 1、Profile 分辨率 256 和原生 Mode2。CSM 与 SMAA 保持不变。具体视图受硬件与画质设置影响，插件发行包不会改写其他工程的配置。
 
 ## 终末地 V2：原生材质缓冲与逐灯 BSDF
 
-终末地 V2 已接入 UE 5.8.3 / CL58210709 的 Substrate Toon。有效配置下，不透明与 Masked 材质在 BasePass 写入 Substrate packed 材质缓冲，延迟光照读取数据，调用插件 BSDF 计算当前灯的响应；原生阴影、间接光和反射参与各自阶段的合成。这是已有功能，不能把整个插件描述为 Unlit／LightDataRT 手算光照。
+终末地 V2 已接入 Substrate Toon。当前适配表登记 UE 5.8.3 / CL58210709 与 5.8.4 / CL58902052。16 份 shader 按版本核对，另有两份可选引擎 C++ 文件在存在时核对。有效配置下，不透明与 Masked 材质在 BasePass 写入 Substrate packed 材质缓冲，延迟光照读取数据，调用插件 BSDF 计算当前灯的响应。原生阴影、间接光和反射参与各自阶段的合成。
 
 这里的“走 GBuffer”指原生延迟材质缓冲路径，实际使用 Substrate 的 packed 布局，不是增加一套插件 GBuffer RT。符合门控的 Skin／Face 数据利用现有字段及额外 word 跨 pass 传递。透明 Skin／附脸层使用 Surface Forward 内的 inline payload，不把透明路径误称为延迟 GBuffer 读回。
 

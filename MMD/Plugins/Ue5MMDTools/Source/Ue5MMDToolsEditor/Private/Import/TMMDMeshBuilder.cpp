@@ -38,6 +38,10 @@
 #include "Misc/FileHelper.h"
 #include "Misc/SlowTask.h"
 #include "Async/Async.h"
+#include "Async/ParallelFor.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 #include "Async/TaskGraphInterfaces.h"
 #include "Containers/Ticker.h"
 #include "UI/MMDImportSetting.h"
@@ -2096,6 +2100,7 @@ static void LogMMDIKSeparationProbe(
 	const TCHAR* Phase,
 	FMMDIKDebugLog& DebugLog)
 {
+	if (!UE_LOG_ACTIVE(LogTemp, Verbose)) return;
 	const FName RightIK(TEXT("\u53f3\u8db3\uff29\uff2b"));
 	const FName LeftIK(TEXT("\u5de6\u8db3\uff29\uff2b"));
 	const FName RightAnkle(TEXT("\u53f3\u8db3\u9996"));
@@ -2299,13 +2304,19 @@ static FVector GetPMXRestLocalTranslation(const UMMDModelDataAsset* ModelDataAss
 	return BoneData.Position;
 }
 
+// 不受动画、附加变形和 IK 影响的骨骼只存一个静止变换。
+static const FTransform& PMXLocalAt(const TArray<FTransform>& Track, int32 FrameIndex)
+{
+	return Track[Track.Num() == 1 ? 0 : FrameIndex];
+}
+
 static void BuildPMXSpaceComponentPoseForFrame(const UMMDModelDataAsset* ModelDataAsset, const TArray<TArray<FTransform>>& PMXLocalTransforms, int32 FrameIndex, TArray<FTransform>& OutComponentTransforms)
 {
 	const int32 NumPMXBones = ModelDataAsset ? ModelDataAsset->Bones.Num() : 0;
 	OutComponentTransforms.SetNum(NumPMXBones);
 	for (int32 PMXBoneIndex = 0; PMXBoneIndex < NumPMXBones; ++PMXBoneIndex)
 	{
-		const FTransform& LocalTransform = PMXLocalTransforms[PMXBoneIndex][FrameIndex];
+		const FTransform& LocalTransform = PMXLocalAt(PMXLocalTransforms[PMXBoneIndex], FrameIndex);
 		const int32 ParentIndex = ModelDataAsset->Bones[PMXBoneIndex].ParentBoneIndex;
 		OutComponentTransforms[PMXBoneIndex] = ModelDataAsset->Bones.IsValidIndex(ParentIndex)
 			? LocalTransform * OutComponentTransforms[ParentIndex]
@@ -2448,8 +2459,27 @@ static bool IsMMDArmOrHandBone(const UMMDModelDataAsset* ModelDataAsset, int32 P
 	return IsMMDArmOrHandBoneName(BoneData.NameJP) || IsMMDArmOrHandBoneName(BoneData.NameEN);
 }
 
-static void SolvePMXSpaceIKChainForFrame(const UMMDModelDataAsset* ModelDataAsset, const FMMDPMXSpaceIKChain& Chain, TArray<TArray<FTransform>>& PMXLocalTransforms, int32 FrameIndex, TArray<FTransform>& PMXComponentTransforms)
+// 避免每转动一个关节都重算头发、衣物等无关骨骼。按原始索引顺序求解所有链的共同祖先集。
+struct FMMDIKPose
 {
+	TConstArrayView<int32> Bones;
+	TConstArrayView<int32> Parents;
+	TArray<FTransform> Components;
+
+	void Refresh(const TArray<TArray<FTransform>>& Local, int32 Frame)
+	{
+		for (const int32 Bone : Bones)
+		{
+			const int32 Parent = Parents[Bone];
+			const FTransform& Transform = PMXLocalAt(Local[Bone], Frame);
+			Components[Bone] = Parents.IsValidIndex(Parent) ? Transform * Components[Parent] : Transform;
+		}
+	}
+};
+
+static void SolvePMXSpaceIKChainForFrame(const FMMDPMXSpaceIKChain& Chain, TArray<TArray<FTransform>>& PMXLocalTransforms, int32 FrameIndex, FMMDIKPose& Pose)
+{
+	const TArray<FTransform>& PMXComponentTransforms = Pose.Components;
 	for (int32 IterationIndex = 0; IterationIndex < Chain.IterationCount; ++IterationIndex)
 	{
 		for (const FMMDPMXSpaceIKChain::FLink& Link : Chain.Links)
@@ -2478,13 +2508,13 @@ static void SolvePMXSpaceIKChainForFrame(const UMMDModelDataAsset* ModelDataAsse
 
 			FTransform NewComponentTransform = PMXComponentTransforms[Link.PMXBoneIndex];
 			NewComponentTransform.SetRotation((DeltaRotation * NewComponentTransform.GetRotation()).GetNormalized());
-			const int32 ParentIndex = ModelDataAsset->Bones[Link.PMXBoneIndex].ParentBoneIndex;
-			FTransform NewLocalTransform = ModelDataAsset->Bones.IsValidIndex(ParentIndex)
+			const int32 ParentIndex = Pose.Parents[Link.PMXBoneIndex];
+			FTransform NewLocalTransform = Pose.Parents.IsValidIndex(ParentIndex)
 				? NewComponentTransform.GetRelativeTransform(PMXComponentTransforms[ParentIndex])
 				: NewComponentTransform;
 			NewLocalTransform.SetRotation(NewLocalTransform.GetRotation().GetNormalized());
 			PMXLocalTransforms[Link.PMXBoneIndex][FrameIndex].SetRotation(NewLocalTransform.GetRotation());
-			BuildPMXSpaceComponentPoseForFrame(ModelDataAsset, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
+			Pose.Refresh(PMXLocalTransforms, FrameIndex);
 		}
 	}
 }
@@ -2506,38 +2536,84 @@ static void ApplyPMXSpaceAppendAndIK(
 		}
 	}
 
-	TArray<FTransform> PMXComponentTransforms;
-	for (int32 FrameIndex = 0; FrameIndex < NumKeys; ++FrameIndex)
-	{
-		BuildPMXSpaceComponentPoseForFrame(ModelDataAsset, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
-		for (const FMMDPMXSpaceRuntimeBone& RuntimeBone : RuntimeBones)
-		{
-			if ((RuntimeBone.bInheritRotation || RuntimeBone.bInheritTranslation)
-				&& PMXAppendBonesToEvaluate.Contains(RuntimeBone.PMXBoneIndex)
-				&& PMXLocalTransforms.IsValidIndex(RuntimeBone.PMXBoneIndex)
-				&& PMXLocalTransforms.IsValidIndex(RuntimeBone.InheritParentPMXBoneIndex))
-			{
-				FTransform& BoneLocal = PMXLocalTransforms[RuntimeBone.PMXBoneIndex][FrameIndex];
-				const FVector ParentRestTranslation = GetPMXRestLocalTranslation(ModelDataAsset, RuntimeBone.InheritParentPMXBoneIndex);
-				const FTransform& ParentLocal = PMXLocalTransforms[RuntimeBone.InheritParentPMXBoneIndex][FrameIndex];
-				if (RuntimeBone.bInheritTranslation)
-				{
-					BoneLocal.AddToTranslation((ParentLocal.GetTranslation() - ParentRestTranslation) * RuntimeBone.InheritInfluence);
-				}
-				if (RuntimeBone.bInheritRotation)
-				{
-					const FQuat WeightedDelta = FQuat::Slerp(FQuat::Identity, ParentLocal.GetRotation(), FMath::Clamp(RuntimeBone.InheritInfluence, 0.0f, 1.0f)).GetNormalized();
-					BoneLocal.SetRotation((BoneLocal.GetRotation() * WeightedDelta).GetNormalized());
-				}
-				BuildPMXSpaceComponentPoseForFrame(ModelDataAsset, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
-			}
+	if (IKChainByPMXBone.IsEmpty()) return;
 
-			if (const FMMDPMXSpaceIKChain* const* Chain = IKChainByPMXBone.Find(RuntimeBone.PMXBoneIndex))
-			{
-				SolvePMXSpaceIKChainForFrame(ModelDataAsset, **Chain, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
-			}
+	TArray<int32> Parents;
+	Parents.Reserve(ModelDataAsset->Bones.Num());
+	for (const FMMDModelBoneData& Bone : ModelDataAsset->Bones) Parents.Add(Bone.ParentBoneIndex);
+	TBitArray<> Required(false, Parents.Num());
+	const auto AddAncestors = [&](int32 Index)
+	{
+		while (Parents.IsValidIndex(Index) && !Required[Index])
+		{
+			Required[Index] = true;
+			Index = Parents[Index];
+		}
+	};
+	for (const auto& Entry : IKChainByPMXBone)
+	{
+		AddAncestors(Entry.Key);
+		AddAncestors(Entry.Value->TargetPMXBoneIndex);
+		for (const auto& Link : Entry.Value->Links) AddAncestors(Link.PMXBoneIndex);
+	}
+	bool bParentFirst = true;
+	TArray<int32> PoseBones;
+	for (TConstSetBitIterator<> It(Required); It; ++It)
+	{
+		const int32 Index = It.GetIndex();
+		PoseBones.Add(Index);
+		bParentFirst &= Parents[Index] < Index;
+	}
+	struct FStep
+	{
+		FMMDPMXSpaceRuntimeBone Bone;
+		const FMMDPMXSpaceIKChain* Chain;
+		bool bAppend;
+		FVector RestPosition;
+	};
+	TArray<FStep> Steps;
+	for (const FMMDPMXSpaceRuntimeBone& Bone : RuntimeBones)
+	{
+		const bool bAppend = PMXAppendBonesToEvaluate.Contains(Bone.PMXBoneIndex)
+			&& Parents.IsValidIndex(Bone.InheritParentPMXBoneIndex);
+		const auto* Chain = IKChainByPMXBone.FindRef(Bone.PMXBoneIndex);
+		if (bAppend || Chain)
+		{
+			Steps.Add({Bone, Chain, bAppend, bAppend
+				? GetPMXRestLocalTranslation(ModelDataAsset, Bone.InheritParentPMXBoneIndex) : FVector::ZeroVector});
 		}
 	}
+
+	// 每块只写自己的帧。父骨后置的旧模型沿用原先的逐帧顺序，保持其历史求值语义。
+	const int32 BlockSize = bParentFirst ? 24 : FMath::Max(1, NumKeys);
+	ParallelFor(FMath::DivideAndRoundUp(NumKeys, BlockSize), [&](int32 Block)
+	{
+		FMMDIKPose Pose{PoseBones, Parents, {}};
+		Pose.Components.SetNum(Parents.Num());
+		const int32 End = FMath::Min((Block + 1) * BlockSize, NumKeys);
+		for (int32 Frame = Block * BlockSize; Frame < End; ++Frame)
+		{
+			Pose.Refresh(PMXLocalTransforms, Frame);
+			for (const FStep& Step : Steps)
+			{
+				const auto& Bone = Step.Bone;
+				if (Step.bAppend)
+				{
+					FTransform& Local = PMXLocalTransforms[Bone.PMXBoneIndex][Frame];
+					const FTransform& Parent = PMXLocalAt(PMXLocalTransforms[Bone.InheritParentPMXBoneIndex], Frame);
+					if (Bone.bInheritTranslation)
+						Local.AddToTranslation((Parent.GetTranslation() - Step.RestPosition) * Bone.InheritInfluence);
+					if (Bone.bInheritRotation)
+					{
+						const FQuat Delta = FQuat::Slerp(FQuat::Identity, Parent.GetRotation(), FMath::Clamp(Bone.InheritInfluence, 0.0f, 1.0f)).GetNormalized();
+						Local.SetRotation((Local.GetRotation() * Delta).GetNormalized());
+					}
+					Pose.Refresh(PMXLocalTransforms, Frame);
+				}
+				if (Step.Chain) SolvePMXSpaceIKChainForFrame(*Step.Chain, PMXLocalTransforms, Frame, Pose);
+			}
+		}
+	});
 }
 
 static void BuildReferenceComponentTransforms(const FReferenceSkeleton& RefSkeleton, const TArray<FTransform>& RefPose, TArray<FTransform>& OutComponentTransforms)
@@ -2592,11 +2668,8 @@ static bool EvaluateMMDModelDataPoseToLocalTransforms(
 	for (int32 PMXBoneIndex = 0; PMXBoneIndex < NumPMXBones; ++PMXBoneIndex)
 	{
 		const FVector RestLocalTranslation = GetPMXRestLocalTranslation(ModelDataAsset, PMXBoneIndex);
-		PMXLocalTransforms[PMXBoneIndex].SetNum(NumKeys);
-		for (int32 FrameIndex = 0; FrameIndex < NumKeys; ++FrameIndex)
-		{
-			PMXLocalTransforms[PMXBoneIndex][FrameIndex] = FTransform(FQuat::Identity, RestLocalTranslation, FVector::OneVector);
-		}
+		PMXLocalTransforms[PMXBoneIndex].Init(FTransform(FQuat::Identity, RestLocalTranslation, FVector::OneVector),
+			PMXTrackMap.Contains(PMXBoneIndex) ? NumKeys : 1);
 	}
 
 	int32 MappedTrackCount = 0;
@@ -2671,67 +2744,6 @@ static bool EvaluateMMDModelDataPoseToLocalTransforms(
 		}
 	}
 
-	if (Settings.bBakeMMDIKToFK)
-	{
-		ApplyPMXSpaceAppendAndIK(ModelDataAsset, PMXRuntimeBones, PMXIKChains, PMXIKAppendBones, PMXLocalTransforms, NumKeys);
-	}
-
-	OutLocalTransforms.SetNum(NumBones);
-	for (int32 BoneIndex = 0; BoneIndex < NumBones; ++BoneIndex)
-	{
-		const FTransform DefaultTransform = RefPose.IsValidIndex(BoneIndex) ? RefPose[BoneIndex] : FTransform::Identity;
-		OutLocalTransforms[BoneIndex].SetNum(NumKeys);
-		for (int32 FrameIndex = 0; FrameIndex < NumKeys; ++FrameIndex)
-		{
-			OutLocalTransforms[BoneIndex][FrameIndex] = DefaultTransform;
-		}
-	}
-
-	TArray<FTransform> RefComponentTransforms;
-	BuildReferenceComponentTransforms(RefSkeleton, RefPose, RefComponentTransforms);
-	TArray<FTransform> PMXComponentTransforms;
-	TArray<FTransform> UEComponentTransforms;
-	TArray<bool> bHasUEComponent;
-	UEComponentTransforms.SetNum(NumBones);
-	bHasUEComponent.SetNum(NumBones);
-
-	for (int32 FrameIndex = 0; FrameIndex < NumKeys; ++FrameIndex)
-	{
-		BuildPMXSpaceComponentPoseForFrame(ModelDataAsset, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
-		for (int32 BoneIndex = 0; BoneIndex < NumBones; ++BoneIndex)
-		{
-			UEComponentTransforms[BoneIndex] = RefComponentTransforms.IsValidIndex(BoneIndex) ? RefComponentTransforms[BoneIndex] : FTransform::Identity;
-			bHasUEComponent[BoneIndex] = false;
-		}
-
-		for (int32 PMXBoneIndex = 0; PMXBoneIndex < NumPMXBones; ++PMXBoneIndex)
-		{
-			const int32 UEBoneIndex = PMXToSkeleton.IsValidIndex(PMXBoneIndex) ? PMXToSkeleton[PMXBoneIndex] : INDEX_NONE;
-			if (UEBoneIndex == INDEX_NONE || !PMXComponentTransforms.IsValidIndex(PMXBoneIndex))
-			{
-				continue;
-			}
-
-			UEComponentTransforms[UEBoneIndex] = ConvertPMXComponentTransformToUE(PMXComponentTransforms[PMXBoneIndex], Settings.PositionScale);
-			bHasUEComponent[UEBoneIndex] = true;
-		}
-
-		for (int32 PMXBoneIndex = 0; PMXBoneIndex < NumPMXBones; ++PMXBoneIndex)
-		{
-			const int32 UEBoneIndex = PMXToSkeleton.IsValidIndex(PMXBoneIndex) ? PMXToSkeleton[PMXBoneIndex] : INDEX_NONE;
-			if (UEBoneIndex == INDEX_NONE || !bHasUEComponent.IsValidIndex(UEBoneIndex) || !bHasUEComponent[UEBoneIndex])
-			{
-				continue;
-			}
-
-			const int32 ParentUEBoneIndex = RefSkeleton.GetParentIndex(UEBoneIndex);
-			const FTransform& ParentComponent = ParentUEBoneIndex != INDEX_NONE && UEComponentTransforms.IsValidIndex(ParentUEBoneIndex)
-				? UEComponentTransforms[ParentUEBoneIndex]
-				: FTransform::Identity;
-			OutLocalTransforms[UEBoneIndex][FrameIndex] = UEComponentTransforms[UEBoneIndex].GetRelativeTransform(ParentComponent);
-		}
-	}
-
 	TSet<int32> PMXBonesToWrite;
 	for (const TPair<int32, TArray<FResolvedVMDBoneKey>>& Pair : PMXTrackMap)
 	{
@@ -2747,6 +2759,64 @@ static bool EvaluateMMDModelDataPoseToLocalTransforms(
 	for (const int32 PMXBoneIndex : PMXIKAffectedBones)
 	{
 		PMXBonesToWrite.Add(PMXBoneIndex);
+		TArray<FTransform>& Track = PMXLocalTransforms[PMXBoneIndex];
+		if (Track.Num() == 1 && NumKeys > 1)
+		{
+			const FTransform Rest = Track[0];
+			Track.Init(Rest, NumKeys);
+		}
+	}
+
+	if (Settings.bBakeMMDIKToFK)
+	{
+		ApplyPMXSpaceAppendAndIK(ModelDataAsset, PMXRuntimeBones, PMXIKChains, PMXIKAppendBones, PMXLocalTransforms, NumKeys);
+	}
+
+	// 仅写出真正会交给动画控制器的轨道。详细诊断需要完整骨架，按需保留。
+	const bool bFullPose = UE_LOG_ACTIVE(LogTemp, Verbose);
+	OutLocalTransforms.SetNum(NumBones);
+	TBitArray<> NeededUE(bFullPose, NumBones);
+	TArray<int32> WriteBones;
+	for (int32 Index = 0; Index < NumPMXBones; ++Index)
+	{
+		const int32 Bone = PMXToSkeleton[Index];
+		if (!OutLocalTransforms.IsValidIndex(Bone) || (!bFullPose && !PMXBonesToWrite.Contains(Index))) continue;
+		if (!OutLocalTransforms[Bone].IsEmpty()) continue;
+		OutLocalTransforms[Bone].SetNum(NumKeys);
+		WriteBones.Add(Bone);
+		NeededUE[Bone] = true;
+		const int32 Parent = RefSkeleton.GetParentIndex(Bone);
+		if (Parent != INDEX_NONE) NeededUE[Parent] = true;
+	}
+	if (bFullPose)
+	{
+		for (int32 Index = 0; Index < NumBones; ++Index)
+			if (OutLocalTransforms[Index].IsEmpty())
+				OutLocalTransforms[Index].Init(RefPose.IsValidIndex(Index) ? RefPose[Index] : FTransform::Identity, NumKeys);
+	}
+
+	TArray<int32> ConvertBones;
+	for (int32 Index = 0; Index < NumPMXBones; ++Index)
+	{
+		const int32 Bone = PMXToSkeleton[Index];
+		if (NeededUE.IsValidIndex(Bone) && NeededUE[Bone]) ConvertBones.Add(Index);
+	}
+	TArray<FTransform> PMXComponentTransforms;
+	TArray<FTransform> UEComponentTransforms;
+	BuildReferenceComponentTransforms(RefSkeleton, RefPose, UEComponentTransforms);
+	for (int32 FrameIndex = 0; FrameIndex < NumKeys; ++FrameIndex)
+	{
+		BuildPMXSpaceComponentPoseForFrame(ModelDataAsset, PMXLocalTransforms, FrameIndex, PMXComponentTransforms);
+		for (const int32 Index : ConvertBones)
+		{
+			UEComponentTransforms[PMXToSkeleton[Index]] = ConvertPMXComponentTransformToUE(PMXComponentTransforms[Index], Settings.PositionScale);
+		}
+		for (const int32 Bone : WriteBones)
+		{
+			const int32 Parent = RefSkeleton.GetParentIndex(Bone);
+			const FTransform& ParentComponent = UEComponentTransforms.IsValidIndex(Parent) ? UEComponentTransforms[Parent] : FTransform::Identity;
+			OutLocalTransforms[Bone][FrameIndex] = UEComponentTransforms[Bone].GetRelativeTransform(ParentComponent);
+		}
 	}
 
 	int32 ArmHandOriginalTrackCount = 0;
@@ -2813,7 +2883,8 @@ int32 BuildMorphTargetsFromPMX(USkeletalMesh* SkeletalMesh, const PMXDatas& PMXI
 	const FSkeletalMeshLODInfo* LODInfo = SkeletalMesh->GetLODInfo(0);
 	const float PositionThreshold = LODInfo ? LODInfo->BuildSettings.MorphThresholdPosition : UE_THRESH_POINTS_ARE_NEAR;
 
-	TArray<TArray<uint32>> PMXVertexToRenderVertices;
+	// 大部分 PMX 顶点只映射一次，内联首个索引，避免为每个顶点分配堆内存。
+	TArray<TArray<uint32, TInlineAllocator<1>>> PMXVertexToRenderVertices;
 	PMXVertexToRenderVertices.SetNum(PMXInfo.ModelVertices.Num());
 	const int32 BaseVertexCount = BaseLODModel.NumVertices;
 	int32 MappedRenderVertexCount = 0;
@@ -2895,18 +2966,14 @@ int32 BuildMorphTargetsFromPMX(USkeletalMesh* SkeletalMesh, const PMXDatas& PMXI
 				continue;
 			}
 
-			TArray<uint32> RenderVertexIndices;
-			if (PMXVertexToRenderVertices.IsValidIndex(MorphVertex.VertexIndex))
-			{
-				RenderVertexIndices = PMXVertexToRenderVertices[MorphVertex.VertexIndex];
-			}
-
-			if (RenderVertexIndices.Num() == 0)
+			TConstArrayView<uint32> RenderVertexIndices = PMXVertexToRenderVertices[MorphVertex.VertexIndex];
+			const uint32 FallbackIndex = static_cast<uint32>(MorphVertex.VertexIndex);
+			if (RenderVertexIndices.IsEmpty())
 			{
 				++MissingMappedVertexCount;
 				if (MorphVertex.VertexIndex < BaseVertexCount)
 				{
-					RenderVertexIndices.Add(static_cast<uint32>(MorphVertex.VertexIndex));
+					RenderVertexIndices = MakeArrayView(&FallbackIndex, 1);
 				}
 			}
 
@@ -2982,14 +3049,15 @@ struct FMMDTextureImportCache
 };
 static FMMDTextureImportCache GMMDTextureImportCache;
 
-// 同图集的材质可以使用不同透明区域；缓存源 mip，覆盖判定留给每个材质的 UV。
+// 同图集的材质可以使用不同透明区域，只保留 alpha 通道供逐槽覆盖判定。
 struct FMMDTextureAlphaPixels
 {
 	static constexpr int32 TileSize = 16;
 	int32 Width = 0;
 	int32 Height = 0;
-	TArray64<uint8> BGRA8;
+	TArray64<uint8> Alpha;
 	TArray<uint8> MinimumAlphaTiles;
+	bool bFullyOpaque = false;
 };
 struct FMMDAlphaCoverageCache
 {
@@ -3255,7 +3323,7 @@ static const FMMDTextureAlphaPixels* GetMMDTextureAlphaPixels(UTexture2D* Textur
 		|| Texture->Source.GetFormat() != TSF_BGRA8) return nullptr;
 	if (const FMMDTextureAlphaPixels* Cached = GMMDAlphaCoverageCache.ByTexture.Find(Texture))
 	{
-		return Cached->BGRA8.IsEmpty() ? nullptr : Cached;
+		return Cached->bFullyOpaque || !Cached->Alpha.IsEmpty() ? Cached : nullptr;
 	}
 	if (GMMDAlphaCoverageCache.ByTexture.Num() > 128)
 		for (auto It = GMMDAlphaCoverageCache.ByTexture.CreateIterator(); It; ++It)
@@ -3264,23 +3332,40 @@ static const FMMDTextureAlphaPixels* GetMMDTextureAlphaPixels(UTexture2D* Textur
 	Pixels.Width = Texture->Source.GetSizeX();
 	Pixels.Height = Texture->Source.GetSizeY();
 	IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>("ImageWrapper");
+	TArray64<uint8> BGRA8;
 	if (Pixels.Width <= 0 || Pixels.Height <= 0
-		|| !Texture->Source.GetMipData(Pixels.BGRA8, 0, &ImageWrapperModule)
-		|| Pixels.BGRA8.Num() < int64(Pixels.Width) * Pixels.Height * 4)
+		|| !Texture->Source.GetMipData(BGRA8, 0, &ImageWrapperModule)
+		|| BGRA8.Num() < int64(Pixels.Width) * Pixels.Height * 4)
 	{
-		Pixels.BGRA8.Empty();
 		return nullptr;
 	}
+	Pixels.Alpha.SetNumUninitialized(int64(Pixels.Width) * Pixels.Height);
 	const int32 TileColumns = FMath::DivideAndRoundUp(Pixels.Width, FMMDTextureAlphaPixels::TileSize);
 	const int32 TileRows = FMath::DivideAndRoundUp(Pixels.Height, FMMDTextureAlphaPixels::TileSize);
 	Pixels.MinimumAlphaTiles.Init(255, TileColumns * TileRows);
-	for (int32 Y = 0; Y < Pixels.Height; ++Y)
-		for (int32 X = 0; X < Pixels.Width; ++X)
+	// 每个任务独占一行分块，只读解码后的像素，不跨线程访问贴图对象。
+	ParallelFor(TileRows, [&](int32 TileY)
+	{
+		const int32 EndY = FMath::Min((TileY + 1) * FMMDTextureAlphaPixels::TileSize, Pixels.Height);
+		for (int32 Y = TileY * FMMDTextureAlphaPixels::TileSize; Y < EndY; ++Y)
 		{
-			uint8& Minimum = Pixels.MinimumAlphaTiles[(Y / FMMDTextureAlphaPixels::TileSize) * TileColumns
-				+ X / FMMDTextureAlphaPixels::TileSize];
-			Minimum = FMath::Min(Minimum, Pixels.BGRA8[(int64(Y) * Pixels.Width + X) * 4 + 3]);
+			const int64 Offset = int64(Y) * Pixels.Width;
+			const uint8* Row = BGRA8.GetData() + Offset * 4 + 3;
+			uint8* Alpha = Pixels.Alpha.GetData() + Offset;
+			for (int32 X = 0; X < Pixels.Width; ++X)
+			{
+				uint8& Minimum = Pixels.MinimumAlphaTiles[TileY * TileColumns + X / FMMDTextureAlphaPixels::TileSize];
+				Alpha[X] = Row[X * 4];
+				Minimum = FMath::Min(Minimum, Alpha[X]);
+			}
 		}
+	}, TileRows < 16 ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
+	Pixels.bFullyOpaque = !Pixels.MinimumAlphaTiles.ContainsByPredicate([](uint8 A) { return A < 255; });
+	if (Pixels.bFullyOpaque)
+	{
+		Pixels.Alpha.Empty();
+		Pixels.MinimumAlphaTiles.Empty();
+	}
 	return &Pixels;
 }
 
@@ -3307,18 +3392,18 @@ static int32 AddressMMDTexturePixel(int32 Coordinate, int32 Size, TextureAddress
 	return FMath::Clamp(Coordinate, 0, Size - 1);
 }
 
-static float SampleMMDTextureAlpha(const FMMDTextureAlphaPixels& Pixels, UTexture2D* Texture, const FVector2D& UV)
+static float SampleMMDTextureAlpha(const FMMDTextureAlphaPixels& Pixels, const TextureAddress (&Addresses)[2], const FVector2D& UV)
 {
-	const TextureAddress AddressX = Texture->AddressX.GetValue();
-	const TextureAddress AddressY = Texture->AddressY.GetValue();
+	const TextureAddress AddressX = Addresses[0];
+	const TextureAddress AddressY = Addresses[1];
 	const double PixelX = AddressMMDTextureUV(UV.X, AddressX) * Pixels.Width - 0.5;
 	const double PixelY = AddressMMDTextureUV(UV.Y, AddressY) * Pixels.Height - 0.5;
 	const int32 X0 = FMath::FloorToInt(PixelX);
 	const int32 Y0 = FMath::FloorToInt(PixelY);
 	auto Alpha = [&](int32 X, int32 Y)
 	{
-		return float(Pixels.BGRA8[(int64(AddressMMDTexturePixel(Y, Pixels.Height, AddressY)) * Pixels.Width
-			+ AddressMMDTexturePixel(X, Pixels.Width, AddressX)) * 4 + 3]);
+		return float(Pixels.Alpha[int64(AddressMMDTexturePixel(Y, Pixels.Height, AddressY)) * Pixels.Width
+			+ AddressMMDTexturePixel(X, Pixels.Width, AddressX)]);
 	};
 	const float FractionX = static_cast<float>(PixelX - X0);
 	const float FractionY = static_cast<float>(PixelY - Y0);
@@ -3326,18 +3411,43 @@ static float SampleMMDTextureAlpha(const FMMDTextureAlphaPixels& Pixels, UTextur
 		FMath::Lerp(Alpha(X0, Y0 + 1), Alpha(X0 + 1, Y0 + 1), FractionX), FractionY);
 }
 
-static bool MMDUVTriangleHasInteriorAlpha(const FMMDTextureAlphaPixels& Pixels, UTexture2D* Texture,
+// 边界跟随源贴图的分块，避免从三角形起点等步长遍历时每块都跨过两个不透明区域。
+struct FMMDAlphaSpan
+{
+	int32 Tile;
+	int32 Last;
+	int32 Source;
+	int32 Step;
+
+	FMMDAlphaSpan(int32 First, int32 Max, int32 Size, TextureAddress Mode)
+	{
+		constexpr int32 Span = FMMDTextureAlphaPixels::TileSize;
+		Source = AddressMMDTexturePixel(First, Size, Mode);
+		Tile = Source / Span;
+		const bool bReverse = Mode == TA_Mirror && (First % (2 * Size) + 2 * Size) % (2 * Size) >= Size;
+		Step = bReverse ? -1 : 1;
+		const int32 Remaining = bReverse ? Source % Span : FMath::Min(Size - 1 - Source, Span - 1 - Source % Span);
+		Last = FMath::Min(First + Remaining, Max);
+		if (Mode == TA_Clamp && (First < 0 || First >= Size))
+		{
+			Step = 0;
+			Last = First < 0 ? FMath::Min(-1, Max) : Max;
+		}
+	}
+};
+
+static bool MMDUVTriangleHasInteriorAlpha(const FMMDTextureAlphaPixels& Pixels, const TextureAddress (&Addresses)[2],
 	const FVector2D (&UV)[3])
 {
+	if (Pixels.bFullyOpaque) return false;
 	FVector2D LocalUV[3] = { UV[0], UV[1], UV[2] };
-	const TextureAddress Addresses[] = { Texture->AddressX.GetValue(), Texture->AddressY.GetValue() };
 	for (int32 Axis = 0; Axis < 2; ++Axis)
 	{
 		const double Minimum = FMath::Min3(LocalUV[0][Axis], LocalUV[1][Axis], LocalUV[2][Axis]);
 		const double Maximum = FMath::Max3(LocalUV[0][Axis], LocalUV[1][Axis], LocalUV[2][Axis]);
 		// 超大平铺或跨 clamp 的非线性区域保守保留 alpha，避免不受限的像素遍历。
 		if (Maximum - Minimum > 2.0 || (Addresses[Axis] == TA_Clamp && (Minimum < 0.0 || Maximum > 1.0)))
-			return Pixels.MinimumAlphaTiles.ContainsByPredicate([](uint8 Alpha) { return Alpha < 255; });
+			return true;
 		const double Period = Addresses[Axis] == TA_Mirror ? 2.0 : 1.0;
 		const double Offset = Addresses[Axis] == TA_Clamp ? 0.0 : FMath::FloorToDouble(Minimum / Period) * Period;
 		for (FVector2D& Point : LocalUV) Point[Axis] -= Offset;
@@ -3355,41 +3465,67 @@ static bool MMDUVTriangleHasInteriorAlpha(const FMMDTextureAlphaPixels& Pixels, 
 	if (MaxX < MinX || MaxY < MinY) return false;
 	// 超大贴图三角的候选区域最多检查 4M texel；超过时保留可能的透明度，不能卡住导入。
 	if ((int64(MaxX) - MinX + 1) * (int64(MaxY) - MinY + 1) > 4 * 1024 * 1024)
-		return Pixels.MinimumAlphaTiles.ContainsByPredicate([](uint8 Alpha) { return Alpha < 255; });
+		return true;
 	const int32 TileColumns = FMath::DivideAndRoundUp(Pixels.Width, FMMDTextureAlphaPixels::TileSize);
 	const double Sign = Area > 0.0 ? 1.0 : -1.0;
-	for (int32 BlockY = MinY; BlockY <= MaxY; BlockY += FMMDTextureAlphaPixels::TileSize)
-		for (int32 BlockX = MinX; BlockX <= MaxX; BlockX += FMMDTextureAlphaPixels::TileSize)
+	int32 EndY, EndX;
+	for (int32 BlockY = MinY; BlockY <= MaxY; BlockY = EndY + 1)
+	{
+		const FMMDAlphaSpan Rows(BlockY, MaxY, Pixels.Height, Addresses[1]);
+		EndY = Rows.Last;
+		for (int32 BlockX = MinX; BlockX <= MaxX; BlockX = EndX + 1)
 		{
-			const int32 EndX = FMath::Min(BlockX + FMMDTextureAlphaPixels::TileSize - 1, MaxX);
-			const int32 EndY = FMath::Min(BlockY + FMMDTextureAlphaPixels::TileSize - 1, MaxY);
-			const int32 SourceMinX = AddressMMDTexturePixel(BlockX, Pixels.Width, Addresses[0]);
-			const int32 SourceMaxX = AddressMMDTexturePixel(EndX, Pixels.Width, Addresses[0]);
-			const int32 SourceMinY = AddressMMDTexturePixel(BlockY, Pixels.Height, Addresses[1]);
-			const int32 SourceMaxY = AddressMMDTexturePixel(EndY, Pixels.Height, Addresses[1]);
-			const bool bContinuousX = Addresses[0] == TA_Mirror
-				? FMath::Abs(SourceMaxX - SourceMinX) == EndX - BlockX : SourceMaxX - SourceMinX == EndX - BlockX;
-			const bool bContinuousY = Addresses[1] == TA_Mirror
-				? FMath::Abs(SourceMaxY - SourceMinY) == EndY - BlockY : SourceMaxY - SourceMinY == EndY - BlockY;
-			if (bContinuousX && bContinuousY
-				&& SourceMinX / FMMDTextureAlphaPixels::TileSize == SourceMaxX / FMMDTextureAlphaPixels::TileSize
-				&& SourceMinY / FMMDTextureAlphaPixels::TileSize == SourceMaxY / FMMDTextureAlphaPixels::TileSize
-				&& Pixels.MinimumAlphaTiles[(SourceMinY / FMMDTextureAlphaPixels::TileSize) * TileColumns
-					+ SourceMinX / FMMDTextureAlphaPixels::TileSize] == 255) continue;
+			const FMMDAlphaSpan Cols(BlockX, MaxX, Pixels.Width, Addresses[0]);
+			EndX = Cols.Last;
+			if (Pixels.MinimumAlphaTiles[Rows.Tile * TileColumns + Cols.Tile] == 255) continue;
 			for (int32 Y = BlockY; Y <= EndY; ++Y)
+			{
+				const int32 SampleY = Rows.Source + (Y - BlockY) * Rows.Step;
+				const uint8* Row = Pixels.Alpha.GetData() + int64(SampleY) * Pixels.Width;
 				for (int32 X = BlockX; X <= EndX; ++X)
 				{
+					if (Row[Cols.Source + (X - BlockX) * Cols.Step] == 255) continue;
 					const FVector2D Point(X, Y);
-					if (Cross(P[1] - P[0], Point - P[0]) * Sign < 0.0
-						|| Cross(P[2] - P[1], Point - P[1]) * Sign < 0.0
-						|| Cross(P[0] - P[2], Point - P[2]) * Sign < 0.0) continue;
-					const int32 SourceX = AddressMMDTexturePixel(X, Pixels.Width, Addresses[0]);
-					const int32 SourceY = AddressMMDTexturePixel(Y, Pixels.Height, Addresses[1]);
-					if (Pixels.BGRA8[(int64(SourceY) * Pixels.Width + SourceX) * 4 + 3] < 255) return true;
+					if (Cross(P[1] - P[0], Point - P[0]) * Sign >= 0.0
+						&& Cross(P[2] - P[1], Point - P[1]) * Sign >= 0.0
+						&& Cross(P[0] - P[2], Point - P[2]) * Sign >= 0.0) return true;
 				}
+			}
 		}
+	}
 	return false;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDAlphaSpanTest, "Ue5MMDTools.Import.AlphaTileAddressing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDAlphaSpanTest::RunTest(const FString&)
+{
+	// 同时验证部分分块、非二次幂、负 UV 与多次跨边界的步长。
+	int32 Samples = 0;
+	for (const auto Mode : {TA_Clamp, TA_Wrap, TA_Mirror})
+		for (const int32 Size : {1, 2, 7, 15, 16, 17, 31, 32, 65, 255, 511})
+			for (int32 Start = -2 * Size; Start < 3 * Size; ++Start)
+			{
+				const int32 Limit = Start + (Start & 31);
+				const FMMDAlphaSpan Range(Start, Limit, Size, Mode);
+				if (Range.Last < Start || Range.Last > Limit) { AddError(TEXT("透明度分块未推进或越过上限")); return false; }
+				for (int32 X = Start; X <= Range.Last; ++X)
+				{
+					const int32 Pixel = AddressMMDTexturePixel(X, Size, Mode);
+					if (Range.Source + (X - Start) * Range.Step != Pixel || Pixel / FMMDTextureAlphaPixels::TileSize != Range.Tile)
+					{
+						AddError(FString::Printf(TEXT("透明度寻址不一致，模式 %d，尺寸 %d，起点 %d，坐标 %d"), int32(Mode), Size, Start, X));
+						return false;
+					}
+					++Samples;
+				}
+			}
+	AddInfo(FString::Printf(TEXT("核对 %d 个贴图采样坐标"), Samples));
+	return true;
+}
+#endif
 
 static FMMDUsedTextureAlpha GatherMMDUsedTextureAlpha(UTexture2D* Texture, const PMXDatas* PMXInfo, int32 MaterialIndex)
 {
@@ -3402,37 +3538,65 @@ static FMMDUsedTextureAlpha GatherMMDUsedTextureAlpha(UTexture2D* Texture, const
 		FirstIndex += FMath::Max(PMXInfo->ModelMaterials[Index].FaceIndexCount, 0);
 	const int64 LastIndex = FMath::Min(FirstIndex + FMath::Max(PMXInfo->ModelMaterials[MaterialIndex].FaceIndexCount, 0),
 		int64(PMXInfo->ModelIndices.Num()));
-	for (int64 Index = FirstIndex; Index + 2 < LastIndex; Index += 3)
+	if (LastIndex <= FirstIndex) return Result;
+	const TextureAddress Addresses[] = {Texture->AddressX.GetValue(), Texture->AddressY.GetValue()};
+	constexpr int32 IndicesPerBlock = 2048 * 3;
+	const int32 BlockCount = int32(FMath::DivideAndRoundUp(LastIndex - FirstIndex, int64(IndicesPerBlock)));
+	TArray<FMMDUsedTextureAlpha, TInlineAllocator<8>> Blocks;
+	Blocks.SetNum(BlockCount);
+	ParallelFor(BlockCount, [&](int32 Block)
 	{
-		FVector2D UV[3];
-		bool bValidUV = true;
-		for (int32 Corner = 0; Corner < 3; ++Corner)
+		FMMDUsedTextureAlpha Partial;
+		const int64 Begin = FirstIndex + int64(Block) * IndicesPerBlock;
+		const int64 End = FMath::Min(LastIndex, Begin + IndicesPerBlock);
+		for (int64 Index = Begin; Index + 2 < End; Index += 3)
 		{
-			const int32 VertexIndex = PMXInfo->ModelIndices[static_cast<int32>(Index) + Corner];
-			if (!PMXInfo->ModelVertices.IsValidIndex(VertexIndex)) { bValidUV = false; break; }
-			UV[Corner] = PMXInfo->ModelVertices[VertexIndex].UV;
-			bValidUV &= FMath::IsFinite(UV[Corner].X) && FMath::IsFinite(UV[Corner].Y);
-		}
-		if (!bValidUV) continue;
-		const FVector2D Samples[] = { UV[0], UV[1], UV[2], (UV[0] + UV[1]) * 0.5,
-			(UV[1] + UV[2]) * 0.5, (UV[2] + UV[0]) * 0.5, (UV[0] + UV[1] + UV[2]) / 3.0 };
-		int32 NonOpaqueVertices = 0;
-		int32 NonOpaqueEdges = 0;
-		bool bNonOpaqueCenter = false;
-		for (int32 SampleIndex = 0; SampleIndex < UE_ARRAY_COUNT(Samples); ++SampleIndex)
-		{
-			const float Alpha = SampleMMDTextureAlpha(*Pixels, Texture, Samples[SampleIndex]);
-			Result.AddSample(Alpha);
-			if (Alpha < 254.5f)
+			FVector2D UV[3];
+			bool bValidUV = true;
+			for (int32 Corner = 0; Corner < 3; ++Corner)
 			{
-				if (SampleIndex < 3) ++NonOpaqueVertices;
-				else if (SampleIndex < 6) ++NonOpaqueEdges;
-				else bNonOpaqueCenter = true;
+				const int32 VertexIndex = PMXInfo->ModelIndices[static_cast<int32>(Index) + Corner];
+				if (!PMXInfo->ModelVertices.IsValidIndex(VertexIndex)) { bValidUV = false; break; }
+				UV[Corner] = PMXInfo->ModelVertices[VertexIndex].UV;
+				bValidUV &= FMath::IsFinite(UV[Corner].X) && FMath::IsFinite(UV[Corner].Y);
 			}
+			if (!bValidUV) continue;
+			if (Pixels->bFullyOpaque)
+			{
+				Partial.Samples += 7;
+				Partial.MaxAlpha = 255.0f;
+				continue;
+			}
+			const FVector2D Samples[] = { UV[0], UV[1], UV[2], (UV[0] + UV[1]) * 0.5,
+				(UV[1] + UV[2]) * 0.5, (UV[2] + UV[0]) * 0.5, (UV[0] + UV[1] + UV[2]) / 3.0 };
+			int32 NonOpaqueVertices = 0;
+			int32 NonOpaqueEdges = 0;
+			bool bNonOpaqueCenter = false;
+			for (int32 SampleIndex = 0; SampleIndex < UE_ARRAY_COUNT(Samples); ++SampleIndex)
+			{
+				const float Alpha = SampleMMDTextureAlpha(*Pixels, Addresses, Samples[SampleIndex]);
+				Partial.AddSample(Alpha);
+				if (Alpha < 254.5f)
+				{
+					if (SampleIndex < 3) ++NonOpaqueVertices;
+					else if (SampleIndex < 6) ++NonOpaqueEdges;
+					else bNonOpaqueCenter = true;
+				}
+			}
+			// 单个边界点的过滤色不能把整个实心材质改透明；折叠 Morph 面仍按自身 UV 检查。
+			Partial.AlphaTriangles += bNonOpaqueCenter || NonOpaqueEdges >= 2 || NonOpaqueVertices == 3
+				|| MMDUVTriangleHasInteriorAlpha(*Pixels, Addresses, UV);
 		}
-		// 单个边界点的过滤色不能把整个实心材质改透明；折叠 Morph 面仍按自身 UV 检查。
-		Result.AlphaTriangles += bNonOpaqueCenter || NonOpaqueEdges >= 2 || NonOpaqueVertices == 3
-			|| MMDUVTriangleHasInteriorAlpha(*Pixels, Texture, UV);
+		Blocks[Block] = Partial;
+	});
+	for (const FMMDUsedTextureAlpha& Partial : Blocks)
+	{
+		Result.Samples += Partial.Samples;
+		Result.NonOpaqueSamples += Partial.NonOpaqueSamples;
+		Result.SoftSamples += Partial.SoftSamples;
+		Result.AlphaTriangles += Partial.AlphaTriangles;
+		Result.MinAlpha = FMath::Min(Result.MinAlpha, Partial.MinAlpha);
+		Result.MaxAlpha = FMath::Max(Result.MaxAlpha, Partial.MaxAlpha);
 	}
 	return Result;
 }
@@ -4198,7 +4362,6 @@ static USkeletalMesh* BuildSkeletalMeshAssetsFromImportData(FSkeletalMeshImportD
 	FReferenceSkeleton RefSkeleton;
 
 	SkeletalMeshImportUtils::ProcessImportMeshInfluences(PMXImportData, CleanAssetName);
-	SkeletalMeshImportUtils::ProcessImportMeshMaterials(SkeletalMesh->GetMaterials(), PMXImportData);
 	SkeletalMeshImportUtils::ProcessImportMeshSkeleton(Skeleton, RefSkeleton, SkeletalDepth, PMXImportData);
 
 	SkeletalMesh->SetRefSkeleton(RefSkeleton);
@@ -4239,11 +4402,7 @@ static USkeletalMesh* BuildSkeletalMeshAssetsFromImportData(FSkeletalMeshImportD
 		ImportedModel = SkeletalMesh->GetImportedModel();
 	}
 
-	if (ImportedModel->LODModels.Num() == 0) {
-		ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
-	}
-
-	FSkeletalMeshLODModel& LODModel = ImportedModel->LODModels[0];
+	TUniquePtr<FSkeletalMeshLODModel> PendingLOD = MakeUnique<FSkeletalMeshLODModel>();
 
 	// 使用 MeshUtilities 构建骨骼网格
 	IMeshUtilities& MeshUtilities = FModuleManager::Get().LoadModuleChecked<IMeshUtilities>("MeshUtilities");
@@ -4271,22 +4430,23 @@ static USkeletalMesh* BuildSkeletalMeshAssetsFromImportData(FSkeletalMeshImportD
 	BuildProgress.MakeDialog();
 	BuildProgress.EnterProgressFrame(1, FText::FromString(TEXT("构建骨骼网格几何...")));
 
-	bool bBuildSuccess = MeshUtilities.BuildSkeletalMesh(
-		LODModel,
-		CleanAssetName,
-		RefSkeleton,
-		LODInfluences,
-		LODWedges,
-		LODFaces,
-		LODPoints,
-		LODPointToRawMap,
-		BuildOptions
-	);
+	// LOD 只消费复制的几何数据。材质和贴图在游戏线程创建，与网格构建重叠。
+	TFuture<bool> MeshResult = Async(EAsyncExecution::ThreadPool, [&]()
+	{
+		return MeshUtilities.BuildSkeletalMesh(*PendingLOD, CleanAssetName, RefSkeleton, LODInfluences,
+			LODWedges, LODFaces, LODPoints, LODPointToRawMap, BuildOptions);
+	});
+	ImportMMDMaterialAssets(PMXImportData, PMXInfo, PMXFilePath);
+	const bool bBuildSuccess = MeshResult.Get();
+	SkeletalMeshImportUtils::ProcessImportMeshMaterials(SkeletalMesh->GetMaterials(), PMXImportData);
 
 	if (!bBuildSuccess) {
 		UE_LOG(LogTemp, Error, TEXT("骨骼网格构建失败"));
 		return nullptr;
 	}
+	ImportedModel->LODModels.Empty();
+	ImportedModel->LODModels.Add(PendingLOD.Release());
+	FSkeletalMeshLODModel& LODModel = ImportedModel->LODModels[0];
 
 	UE_LOG(LogTemp, Verbose, TEXT("[MMD诊断] BuildSkeletalMesh后: RefSkeleton.GetNum()=%d, GetRawBoneNum()=%d, LODModel.RequiredBones=%d, LODModel.ActiveBoneIndices=%d, Sections=%d"),
 		RefSkeleton.GetNum(), RefSkeleton.GetRawBoneNum(),
@@ -4471,7 +4631,7 @@ USkeletalMesh* TMMDMeshBuilder::BuildSkeletalMeshFromPMX(const PMXDatas& PMXInfo
 
 	FSkeletalMeshImportData PMXImportData;
 	PreparePMXImportData(PMXImportData, PMXInfo, PMXFilePath);
-	ImportMMDMaterialAssets(PMXImportData, PMXInfo, PMXFilePath);
+	ResetMMDTextureImportCache();
 
 	if (PMXImportData.Points.Num() == 0 || PMXImportData.Faces.Num() == 0) {
 		UE_LOG(LogTemp, Error, TEXT("导入数据无效"));
@@ -4573,6 +4733,10 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 		UE_LOG(LogTemp, Log, TEXT("[MMD 异步导入] 数据准备完成，开始分帧导入材质: %s（材质 %d 个）"),
 			*PMXFilePath, PMXData->ModelMaterials.Num());
 
+		// 给后台 LOD 独立的几何快照，材质继续在游戏线程分帧导入。
+		bMaterialPhase = true;
+		BeginBuildOnGameThread();
+		if (bFinished) return;
 		TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateSP(this, &FMMDAsyncMeshImportState::TickMaterials), 0.0f);
 	}
@@ -4583,7 +4747,8 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 		if (bFinished) return false;
 		if (bCancelled.load(std::memory_order_relaxed) || IsMMDAsyncImportServiceStopped())
 		{
-			FinishAndNotify(nullptr);
+			// 几何任务尚未返回时，由其回调完成取消，避免在此阻塞编辑器。
+			if (bGeometryReady) FinishAndNotify(nullptr);
 			return false;
 		}
 		const double FrameStart = FPlatformTime::Seconds();
@@ -4593,7 +4758,7 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 		{
 			if (bCancelled.load(std::memory_order_relaxed))
 			{
-				FinishAndNotify(nullptr);
+				if (bGeometryReady) FinishAndNotify(nullptr);
 				return false;
 			}
 			ImportData->Materials.Add(ImportSingleMMDMaterialAsset(
@@ -4612,9 +4777,10 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 
 		if (NextMaterialIndex >= TotalMaterials)
 		{
+			ResetMMDTextureImportCache();
 			ImportData->MaxMaterialIndex = FMath::Max(0, ImportData->Materials.Num() - 1);
-			// 材质完成，启动游戏线程收尾阶段
-			BeginBuildOnGameThread();
+			bMaterialsReady = true;
+			if (bGeometryReady) SwapAndFinalize();
 			return false;
 		}
 		return true; // 继续 tick
@@ -4646,7 +4812,6 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 
 			int32 SkeletalDepth = 0;
 			SkeletalMeshImportUtils::ProcessImportMeshInfluences(*ImportData, CleanAsset);
-			SkeletalMeshImportUtils::ProcessImportMeshMaterials(SkeletalMesh->GetMaterials(), *ImportData);
 			SkeletalMeshImportUtils::ProcessImportMeshSkeleton(Skeleton, LODRefSkeleton, SkeletalDepth, *ImportData);
 
 			SkeletalMesh->SetRefSkeleton(LODRefSkeleton);
@@ -4682,6 +4847,7 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 
 			ImportData->CopyLODImportData(LODPoints, LODWedges, LODFaces, LODInfluences, LODPointToRawMap);
 
+			MeshUtilities = &FModuleManager::Get().LoadModuleChecked<IMeshUtilities>("MeshUtilities");
 			// 启动后台 LOD 构建
 			LODWork = Async(EAsyncExecution::ThreadPool, [WeakThis = TWeakPtr<FMMDAsyncMeshImportState, ESPMode::ThreadSafe>(AsShared())]()
 			{
@@ -4705,9 +4871,7 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 			}
 
 			BackgroundLODModel = MakeUnique<FSkeletalMeshLODModel>();
-			IMeshUtilities& MeshUtils = FModuleManager::Get().LoadModuleChecked<IMeshUtilities>("MeshUtilities");
-
-			const bool bOK = MeshUtils.BuildSkeletalMesh(
+			const bool bOK = MeshUtilities->BuildSkeletalMesh(
 				*BackgroundLODModel,
 				MeshName,
 				LODRefSkeleton,
@@ -4738,7 +4902,12 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 
 			AsyncTask(ENamedThreads::GameThread, [WeakThis = TWeakPtr<FMMDAsyncMeshImportState, ESPMode::ThreadSafe>(AsShared())]()
 			{
-				if (auto S = WeakThis.Pin()) S->SwapAndFinalize();
+				if (auto S = WeakThis.Pin(); S && !S->bFinished)
+				{
+					S->bGeometryReady = true;
+					if (S->bCancelled.load(std::memory_order_relaxed)) S->FinishAndNotify(nullptr);
+					else if (S->bMaterialsReady) S->SwapAndFinalize();
+				}
 			});
 		}
 
@@ -4753,6 +4922,7 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 			}
 
 			FSkeletalMeshModel* ImportedModel = SkeletalMesh->GetImportedModel();
+			SkeletalMeshImportUtils::ProcessImportMeshMaterials(SkeletalMesh->GetMaterials(), *ImportData);
 			if (!ImportedModel || !BackgroundLODModel.IsValid())
 			{
 				FinishAndNotify(nullptr);
@@ -4903,6 +5073,7 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 		// 回调可直接开始下一批导入，因此先释放活动批次（仅游戏线程访问）。
 		if (GetActiveMMDAsyncImport() == AsShared())
 		{
+			ResetMMDTextureImportCache();
 			GetActiveMMDAsyncImport().Reset();
 		}
 
@@ -4927,6 +5098,10 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 	bool bSuppressCallbacks = false;
 	TFuture<void> ParseWork;
 	TFuture<void> LODWork;
+	IMeshUtilities* MeshUtilities = nullptr;
+	bool bMaterialsReady = false;
+	bool bGeometryReady = false;
+	bool bMaterialPhase = false;
 
 	TUniquePtr<PMXDatas> PMXData;
 	TUniquePtr<FSkeletalMeshImportData> ImportData;
@@ -4953,6 +5128,17 @@ struct FMMDAsyncMeshImportState : public TSharedFromThis<FMMDAsyncMeshImportStat
 	UPackage* SkeletonPackage = nullptr;
 	FString BasePath; FString CleanBasePath; FString PMXModelDirName; FString CleanAsset; FString CleanSkeletonName;
 };
+
+FText FMMDAsyncMeshImportHandle::GetProgressText() const
+{
+	check(IsInGameThread());
+	const auto State = StatePtr.Pin();
+	if (!State || State->bFinished) return FText::FromString(TEXT("保存材质和贴图…"));
+	if (!State->bMaterialPhase) return FText::FromString(TEXT("读取模型与骨架…"));
+	if (!State->bMaterialsReady)
+		return FText::FromString(FString::Printf(TEXT("导入材质与贴图  %d / %d"), State->NextMaterialIndex, State->PMXData->ModelMaterials.Num()));
+	return FText::FromString(State->bGeometryReady ? TEXT("生成表情与模型资产…") : TEXT("构建骨骼网格…"));
+}
 
 void FMMDAsyncMeshImportHandle::Cancel()
 {

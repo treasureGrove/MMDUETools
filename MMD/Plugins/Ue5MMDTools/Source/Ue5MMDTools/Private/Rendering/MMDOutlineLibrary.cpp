@@ -9,6 +9,7 @@
 #include "Rendering/MMDOutlineState.h"
 #include "Stage/MMDStageLibrary.h"
 #include "Stage/MMDStageRenderPreset.h"
+#include "Stage/MMDStudioStyleState.h"
 
 namespace
 {
@@ -107,6 +108,10 @@ bool UMMDOutlineLibrary::ApplyMMDOutline(USkeletalMeshComponent* Component, bool
 		return false;
 	}
 
+	const auto* Style = bEnabled ? Component->GetAssetUserData<UMMDStudioStyleState>() : nullptr;
+	if (Style && (Style->SourceMesh != Mesh || Style->Outline.IsNone())) Style = nullptr;
+	// 工作台只接管 PMX 的逐槽描边，尊重用户后来指定的全局叠加层。
+	if (Style && Component->GetOverlayMaterial()) return true;
 	// 全局 Overlay 会填补空槽，因此必须先清空，才能保留 PMX 未启用描边的材质段。
 	Component->SetOverlayMaterial(nullptr);
 	const int32 SlotCount = Component->GetNumMaterials();
@@ -115,6 +120,19 @@ bool UMMDOutlineLibrary::ApplyMMDOutline(USkeletalMeshComponent* Component, bool
 	{
 		UMaterialInterface* Material = bEnabled && UserData->OutlineMaterials.IsValidIndex(SlotIndex)
 			? UserData->OutlineMaterials[SlotIndex].Get() : nullptr;
+		if (Style)
+		{
+			// Actor 重建与 BeginPlay 会再次走这里，保留当前风格和后续单独替换的叠加层。
+			const auto* Existing = Component->GetOverlayMaterial(true, SlotIndex);
+			if (Material && Style->SourceOverlays.IsValidIndex(SlotIndex) && Style->SourceOverlays[SlotIndex] == Material
+				&& Style->AppliedOverlays.IsValidIndex(SlotIndex))
+			{
+				auto* Applied = Style->AppliedOverlays[SlotIndex].Get();
+				if (Existing && Existing != Applied && Existing != Material) continue;
+				Material = Applied;
+			}
+			else continue;
+		}
 		Component->SetOverlayMaterial(Material, true, SlotIndex);
 		if (!bEnabled && PresetState && PresetState->AppliedSlotOverlays.IsValidIndex(SlotIndex))
 			PresetState->AppliedSlotOverlays[SlotIndex] = nullptr;

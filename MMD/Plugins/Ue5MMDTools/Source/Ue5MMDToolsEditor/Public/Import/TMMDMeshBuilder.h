@@ -88,6 +88,9 @@ public:
 	/** 是否已请求取消。 */
 	UE5MMDTOOLSEDITOR_API bool IsCancelled() const;
 
+	/** 在游戏线程读取实际导入阶段。 */
+	UE5MMDTOOLSEDITOR_API FText GetProgressText() const;
+
 private:
 	friend class TMMDMeshBuilder;
 	TWeakPtr<FMMDAsyncMeshImportState, ESPMode::ThreadSafe> StatePtr;

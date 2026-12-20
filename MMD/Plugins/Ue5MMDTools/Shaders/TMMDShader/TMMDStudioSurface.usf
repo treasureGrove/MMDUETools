@@ -1,0 +1,23 @@
+// 仅处理底色、饱和度和几何边缘。原生 Toon 逐灯计算明暗、阴影、高光和间接光。
+struct TMMDStudioSurface
+{
+    float3 OutputColor(FMaterialPixelParameters Parameters, float3 base_color, float color_saturation,
+        float edge_width, float edge_strength, float3 edge_color)
+    {
+        float3 world_normal = Parameters.TangentToWorld[2];
+        float n_dot_v = saturate(abs(dot(world_normal, Parameters.CameraVector)));
+        float rim = 1.0 - n_dot_v;
+        float grazing = smoothstep(1.0 - clamp(edge_width, 0.01, 1.0), 1.0, rim);
+        float luma = dot(base_color, float3(0.2126, 0.7152, 0.0722));
+        float3 albedo = saturate(lerp(luma.xxx, base_color, clamp(color_saturation, 0.0, 2.0)));
+        // 深色衣料在斜视角保留宽而弱的反光带，正视区域维持原色。
+        float dark = 1.0 - smoothstep(0.0, 0.12, luma);
+        float broad = dark * rim * (0.20 + 0.22 * rim);
+        float narrow = grazing * (0.24 + 0.76 * sqrt(saturate(luma)));
+        float3 sheen = edge_color * (narrow + broad) * saturate(edge_strength);
+        return saturate(albedo + (1.0 - albedo) * sheen);
+    }
+};
+
+TMMDStudioSurface studio;
+return studio.OutputColor(Parameters, base_color, color_saturation, edge_width, edge_strength, edge_color);

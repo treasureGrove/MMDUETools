@@ -16,6 +16,10 @@
 #include "Misc/SecureHash.h"
 #include "ShaderCompilerCore.h"
 #include "ShaderCore.h"
+#include <array>
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMMDEndfieldNativeBackend, Log, All);
 
@@ -49,8 +53,8 @@ namespace
 	};
 
 	// 固定引擎私有接口；按 (Major, Minor, Patch, Changelist) 查表校验，源文件不同就保留原生着色，不尝试模糊匹配补丁。
-	const FMMDEndfieldBackendGuard MMDEndfieldBackendGuards_5_8_3_CL58210709[] =
-	{
+	constexpr std::array<FMMDEndfieldBackendGuard, 18> MMDEndfieldBackendGuards_5_8_3_CL58210709 =
+	{{
 		{ TEXT("Private/Substrate/SubstrateEvaluation.ush"), TEXT("7D6CF09DDE26622376826A4D8D48FDDE6C8A1586"), true },
 		{ TEXT("Private/Substrate/Substrate.ush"), TEXT("4565C2E6522189E3BE54DDB9A4D4AD04BE9D8CD0"), true },
 		{ TEXT("Private/Substrate/SubstrateToonBSDF.ush"), TEXT("EE6423AE0FAC8E72F5AF7588AB9283A40FB51976"), true },
@@ -69,11 +73,20 @@ namespace
 		{ TEXT("Private/Substrate/SubstrateLightingCommon.ush"), TEXT("0584ED0DC8BBF39C91FF837C2FE4CAB3D77482F6"), true },
 		{ TEXT("Source/Runtime/Engine/Private/Rendering/ToonProfile.cpp"), TEXT("D53A66718C5C09DDB74687FBB8F2D14A49BA07F1"), false },
 		{ TEXT("Source/Runtime/Engine/Private/Materials/SubstrateTranslatorCommon.cpp"), TEXT("1031A237D3C0C97342484DC962987A568A5F4DA8"), false },
-	};
+	}};
+
+	// 5.8.4 的 16 份着色器和 ToonProfile 与 5.8.3 相同，翻译器单独校验。
+	constexpr auto MMDEndfieldBackendGuards_5_8_4_CL58902052 = []()
+	{
+		auto Guards = MMDEndfieldBackendGuards_5_8_3_CL58210709;
+		Guards.back().ExpectedHash = TEXT("B7E39100C8B96B1420CC272E303B4740D9C6AEB4");
+		return Guards;
+	}();
 
 	const FMMDEndfieldBackendEngineProfile MMDEndfieldBackendEngineProfiles[] =
 	{
-		{ 5, 8, 3, 58210709, TEXT("UE 5.8.3 CL58210709"), MMDEndfieldBackendGuards_5_8_3_CL58210709, UE_ARRAY_COUNT(MMDEndfieldBackendGuards_5_8_3_CL58210709) },
+		{ 5, 8, 3, 58210709, TEXT("UE 5.8.3 CL58210709"), MMDEndfieldBackendGuards_5_8_3_CL58210709.data(), int32(MMDEndfieldBackendGuards_5_8_3_CL58210709.size()) },
+		{ 5, 8, 4, 58902052, TEXT("UE 5.8.4 CL58902052"), MMDEndfieldBackendGuards_5_8_4_CL58902052.data(), int32(MMDEndfieldBackendGuards_5_8_4_CL58902052.size()) },
 	};
 
 	const FMMDEndfieldBackendEngineProfile* MMDEndfieldBackendActiveProfile = &MMDEndfieldBackendEngineProfiles[0];
@@ -696,6 +709,22 @@ namespace
 	}
 }
 
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDNativeEngineProfilesTest, "Ue5MMDTools.Rendering.NativeBackend.EngineProfiles",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
+bool FMMDNativeEngineProfilesTest::RunTest(const FString&)
+{
+	for (const auto& Profile : MMDEndfieldBackendEngineProfiles)
+	{
+		TestTrue(Profile.Label, MMDEndfieldBackendFindEngineProfile(FEngineVersion(Profile.Major, Profile.Minor, Profile.Patch, Profile.Changelist, TEXT(""))) == &Profile);
+		TestEqual(TEXT("签名数量"), Profile.GuardCount, 18);
+	}
+	TestNull(TEXT("不允许跨补丁匹配"), MMDEndfieldBackendFindEngineProfile(FEngineVersion(5, 8, 3, 58902052, TEXT(""))));
+	TestNull(TEXT("不允许匹配未登记的 CL"), MMDEndfieldBackendFindEngineProfile(FEngineVersion(5, 8, 4, 58902053, TEXT(""))));
+	return true;
+}
+#endif
+
 namespace MMDEndfieldNativeBackend
 {
 	const TCHAR* GetCompiledPayloadProtocol()
@@ -766,7 +795,9 @@ namespace MMDEndfieldNativeBackend
 		if (!MMDEndfieldBackendActiveProfile)
 		{
 			MMDEndfieldBackendActiveProfile = &MMDEndfieldBackendEngineProfiles[0];
-			MMDEndfieldBackendFail(FString::Printf(TEXT("Requires %s, found %s."), MMDEndfieldBackendEngineProfiles[0].Label, *Status.EngineVersion));
+			TArray<FString> Supported;
+			for (const auto& Profile : MMDEndfieldBackendEngineProfiles) Supported.Emplace(Profile.Label);
+			MMDEndfieldBackendFail(FString::Printf(TEXT("Requires %s, found %s."), *FString::Join(Supported, TEXT(" or ")), *Status.EngineVersion));
 			return;
 		}
 		if (Status.bCookedData)

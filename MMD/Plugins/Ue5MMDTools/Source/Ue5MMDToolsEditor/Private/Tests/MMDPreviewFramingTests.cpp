@@ -23,6 +23,11 @@ namespace
 bool FMMDPreviewFramingTest::RunTest(const FString& Parameters)
 {
 	const double Padding = 1.18;
+	const double FilmAspect = 16. / 9.;
+	const double WideFOV = MMDGetViewportFramingFOV(45., FilmAspect, 3.5);
+	TestTrue(TEXT("超宽视口保留相机垂直视角"), FMath::IsNearlyEqual(FMath::Tan(FMath::DegreesToRadians(WideFOV / 2)) / 3.5,
+		FMath::Tan(FMath::DegreesToRadians(22.5)) / FilmAspect, .000001));
+	TestEqual(TEXT("竖屏预览保留原水平视角"), MMDGetViewportFramingFOV(45., FilmAspect, .75), 45.);
 	const double NearClip = 10.0;
 	const FBox Samples[] = {
 		FBox::BuildAABB(FVector(0, 0, 85), FVector(35, 18, 85)),

@@ -3,6 +3,14 @@
 #include "CoreMinimal.h"
 #include "Math/RotationMatrix.h"
 
+// 关卡视口没有电影机的上下遮幅，宽视口保持原镜头的垂直视角，窄视口保持水平视角。
+inline double MMDGetViewportFramingFOV(double FilmHorizontalFOV, double FilmAspect, double ViewportAspect)
+{
+	if (FilmAspect <= .01 || ViewportAspect <= FilmAspect) return FilmHorizontalFOV;
+	const double HalfAngle = FMath::DegreesToRadians(FMath::Clamp(FilmHorizontalFOV, 1., 175.) * .5);
+	return FMath::Min(175., FMath::RadiansToDegrees(2. * FMath::Atan(FMath::Tan(HalfAngle) * ViewportAspect / FilmAspect)));
+}
+
 // 目标固定为 Bounds 中心；方向为目标到相机，姿态与 (Target - Camera).Rotation() 一致（无滚转）。
 // HorizontalFovDegrees 为实际画幅的水平视角；Padding=1.18 将限制轴占比控制在约 85%。
 inline double MMDGetBoundsFramingDistance(const FBox& Bounds, const FVector& TargetToCameraDirection,

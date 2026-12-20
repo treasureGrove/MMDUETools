@@ -5,6 +5,8 @@
 #include "Import/TMMDMeshBuilder.h"
 #include "AssetCompilingManager.h"
 #include "Animation/AnimSequence.h"
+#include "Animation/AnimData/IAnimationDataModel.h"
+#include "Misc/Crc.h"
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "HAL/FileManager.h"
@@ -164,10 +166,15 @@ int32 UMMDEndfieldImportSampleCommandlet::Main(const FString& Params)
 
     TPMXParser PmxParser;
     TVMDParser VmdParser;
-    if (!PmxParser.ParsePMXFile(SourcePmx) || !VmdParser.ParseVMDFile(SourceVmd))
+    const double ParseStart = FPlatformTime::Seconds();
+    const bool bParsedMesh = PmxParser.ParsePMXFile(SourcePmx);
+    const double ParsedMesh = FPlatformTime::Seconds();
+    if (!bParsedMesh || !VmdParser.ParseVMDFile(SourceVmd))
     {
         Errors.Add(TEXT("PMX 或 VMD 解析失败")); return 1;
     }
+    Report->SetNumberField(TEXT("pmx_parse_ms"), (ParsedMesh - ParseStart) * 1000.0);
+    Report->SetNumberField(TEXT("vmd_parse_ms"), (FPlatformTime::Seconds() - ParsedMesh) * 1000.0);
     TArray<TSharedPtr<FJsonValue>> MissingTextures;
     for (const FString& RelativeTexture : PmxParser.PMXInfo.ModelTexturePaths)
     {
@@ -208,7 +215,9 @@ int32 UMMDEndfieldImportSampleCommandlet::Main(const FString& Params)
     const bool PreviousStandard = TMMDMeshBuilder::IsUseStandardMaterials();
     TMMDMeshBuilder::SetUseStandardMaterials(true);
     ON_SCOPE_EXIT { TMMDMeshBuilder::SetUseStandardMaterials(PreviousStandard); };
+    const double MeshStart = FPlatformTime::Seconds();
     TStrongObjectPtr<USkeletalMesh> Mesh(TMMDMeshBuilder::BuildSkeletalMeshFromPMX(PmxParser.PMXInfo, MountRoot, UniqueName, LogicalPmx));
+    Report->SetNumberField(TEXT("pmx_build_ms"), (FPlatformTime::Seconds() - MeshStart) * 1000.0);
     if (!Mesh.IsValid() || !Mesh->GetSkeleton() || Mesh->GetOutermost()->GetName() != MeshPackage)
     {
         Errors.Add(TEXT("现有 PMX 导入器没有生成预期沙盒网格")); return 1;
@@ -238,9 +247,11 @@ int32 UMMDEndfieldImportSampleCommandlet::Main(const FString& Params)
     {
         Errors.Add(TEXT("动画输出不在所选 Saved 沙盒")); return 1;
     }
+    const double MotionStart = FPlatformTime::Seconds();
     TStrongObjectPtr<UAnimSequence> Animation(TMMDMeshBuilder::BuildVMDAnimation(Motion, Context, Settings, &AnimationReport));
     if (!Animation.IsValid() || AnimationReport.HasErrors()) { Errors.Add(TEXT("现有 VMD 构建失败")); return 1; }
     Animation->WaitOnExistingCompression();
+    Report->SetNumberField(TEXT("vmd_build_ms"), (FPlatformTime::Seconds() - MotionStart) * 1000.0);
     if (!Animation->IsBoneCompressedDataValid()) { Errors.Add(TEXT("动作骨骼压缩未完成")); return 1; }
     FAssetCompilingManager::Get().FinishAllCompilation();
     const FSkeletalMeshModel* Imported = Mesh->GetImportedModel();
@@ -278,6 +289,42 @@ int32 UMMDEndfieldImportSampleCommandlet::Main(const FString& Params)
     Report->SetNumberField(TEXT("materials"), Mesh->GetMaterials().Num());
     Report->SetNumberField(TEXT("bones"), Mesh->GetRefSkeleton().GetNum());
     Report->SetNumberField(TEXT("morph_targets"), Mesh->GetMorphTargets().Num());
+    // 顺序固定，比较优化前后的拓扑、父材质绑定和逐帧动画，不把随机包名或结构体填充计入。
+    const auto& LOD = Imported->LODModels[0];
+    Report->SetStringField(TEXT("index_crc"), FString::Printf(TEXT("%08X"),
+        FCrc::MemCrc32(LOD.IndexBuffer.GetData(), LOD.IndexBuffer.Num() * sizeof(uint32))));
+    TArray<TSharedPtr<FJsonValue>> Parents;
+    for (const FSkeletalMaterial& Slot : Mesh->GetMaterials())
+    {
+        const UMaterial* Parent = Slot.MaterialInterface ? Slot.MaterialInterface->GetMaterial() : nullptr;
+        Parents.Add(MakeShared<FJsonValueString>(GetNameSafe(Parent)));
+    }
+    Report->SetArrayField(TEXT("material_parents"), Parents);
+    if (const IAnimationDataModel* Model = Animation->GetDataModel())
+    {
+        TArray<FName> Tracks;
+        Model->GetBoneTrackNames(Tracks);
+        Tracks.Sort(FNameLexicalLess());
+        uint32 TracksCrc = 0;
+        TArray<FTransform> Keys;
+        for (FName Track : Tracks)
+        {
+            TracksCrc = FCrc::StrCrc32(*Track.ToString(), TracksCrc);
+            Keys.Reset();
+            Model->GetBoneTrackTransforms(Track, Keys);
+            for (const FTransform& Key : Keys)
+            {
+                const FVector3f Position(Key.GetLocation()), Scale(Key.GetScale3D());
+                const FQuat4f Rotation(Key.GetRotation());
+                TracksCrc = FCrc::MemCrc32(&Position, sizeof(Position), TracksCrc);
+                TracksCrc = FCrc::MemCrc32(&Rotation, sizeof(Rotation), TracksCrc);
+                TracksCrc = FCrc::MemCrc32(&Scale, sizeof(Scale), TracksCrc);
+            }
+        }
+        Report->SetNumberField(TEXT("animation_tracks"), Tracks.Num());
+        Report->SetNumberField(TEXT("animation_curves"), Model->GetNumberOfFloatCurves());
+        Report->SetStringField(TEXT("animation_crc"), FString::Printf(TEXT("%08X"), TracksCrc));
+    }
     Report->SetNumberField(TEXT("asset_count"), AssetFiles.Num());
     Report->SetArrayField(TEXT("asset_files"), AssetFiles);
     TArray<TSharedPtr<FJsonValue>> AnimationWarnings;

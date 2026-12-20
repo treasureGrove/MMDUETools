@@ -1,11 +1,15 @@
 #include "Studio/MMDStudioService.h"
+#include "Studio/MMDStudioLooks.h"
 #include "Studio/MMDStudioMaterials.h"
+#include "Studio/MMDStudioMaterialFraming.h"
 #include "Studio/MMDStudioPhysics.h"
 #include "Studio/MMDStudioProduction.h"
 #include "Actors/AMMDActor.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Stage/MMDStageActor.h"
 #include "Stage/MMDStageRenderPreset.h"
+#include "Stage/MMDStageMaterialState.h"
+#include "Stage/MMDStudioStyleState.h"
 #include "Import/MMDModelDataAsset.h"
 #include "UI/MMDPreviewFraming.h"
 #include "CineCameraActor.h"
@@ -16,6 +20,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
+#include "Editor/Transactor.h"
 #include "Engine/Blueprint.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/Selection.h"
@@ -26,6 +31,10 @@
 #include "LevelEditorViewport.h"
 #include "LevelUtils.h"
 #include "Misc/FileHelper.h"
+#include "LevelSequence.h"
+#include "LevelSequenceEditorBlueprintLibrary.h"
+#include "MovieScene.h"
+#include "MovieSceneTrack.h"
 #include "ScopedTransaction.h"
 #include "UnrealClient.h"
 
@@ -188,7 +197,9 @@ namespace Scene
 		UCameraComponent* Lens = Camera->GetCameraComponent();
 		Client->SetViewLocation(Lens->GetComponentLocation());
 		Client->SetViewRotation(Lens->GetComponentRotation());
-		Client->ViewFOV = Lens->FieldOfView;
+		const FIntPoint Pixels = Client->Viewport->GetSizeXY();
+		const double Aspect = double(Pixels.X) / FMath::Max(Pixels.Y, 1);
+		Client->ViewFOV = float(MMDGetViewportFramingFOV(Lens->FieldOfView, Lens->AspectRatio, Aspect));
 		bool bGame;
 		if (Args.TryGetBoolField(TEXT("game"), bGame)) Client->SetGameView(bGame);
 		Client->Invalidate();
@@ -216,26 +227,79 @@ namespace Scene
 		return true;
 	}
 
+	static void GetSubjectBounds(AActor* Subject, FVector& Center, FVector& Extent)
+	{
+		// 角色的剔除范围可能为描边或物理扩张，取景和地面位置只考虑实际姿势。
+		const FBox Pose = MMDStudioMaterials::PosedBounds(Subject->FindComponentByClass<USkeletalMeshComponent>());
+		if (Pose.IsValid && Pose.GetSize().Z > 2.) Pose.GetCenterAndExtents(Center, Extent);
+		else Subject->GetActorBounds(false, Center, Extent);
+	}
+
+	static const FName LightRoles[] = {TEXT("MMDStudio.Key"), TEXT("MMDStudio.Fill"), TEXT("MMDStudio.Rim")};
+
+	// 只在面板没有会话引用时查找。仅复用当前层级中标记完整且唯一的工作台对象。
+	static bool FindSetup(UWorld* World, FJsonObject& Args, bool bCamera, bool bRig, FString& Error)
+	{
+		ULevel* Level = World->GetCurrentLevel();
+		if (bCamera && !Args.HasField(TEXT("camera")))
+		{
+			for (TActorIterator<ACineCameraActor> It(World); It; ++It)
+			{
+				if (It->GetLevel() != Level || !It->ActorHasTag(TEXT("MMDStudioCamera"))) continue;
+				if (Args.HasField(TEXT("camera"))) { Error = TEXT("有多台工作台相机，请在大纲中确认保留哪一台。"); return false; }
+				Args.SetStringField(TEXT("camera"), It->GetPathName());
+			}
+		}
+		if (bRig && !Args.HasField(TEXT("reuse")))
+		{
+			ADirectionalLight* Found[3] = {};
+			int32 Count = 0;
+			for (TActorIterator<ADirectionalLight> It(World); It; ++It)
+			{
+				if (It->GetLevel() != Level || !It->ActorHasTag(TEXT("MMDStudioLight"))) continue;
+				++Count;
+				const TCHAR* LegacyNames[] = {TEXT("MMD Key"),TEXT("MMD Fill"),TEXT("MMD Rim")};
+				const bool bLegacy = !It->ActorHasTag(LightRoles[0]) && !It->ActorHasTag(LightRoles[1]) && !It->ActorHasTag(LightRoles[2]);
+				for (int32 I = 0; I < 3; ++I)
+					if (It->ActorHasTag(LightRoles[I]) || (bLegacy && It->GetActorLabel() == LegacyNames[I])) Found[I] = *It;
+			}
+			if (Count)
+			{
+				if (Count != 3 || !Found[0] || !Found[1] || !Found[2] || Found[0]->GetFolderPath() != Found[1]->GetFolderPath()
+					|| Found[0]->GetFolderPath() != Found[2]->GetFolderPath())
+				{ Error = TEXT("工作台灯组不完整或有多组，请在大纲检查主灯、补光和轮廓光。"); return false; }
+				TArray<TSharedPtr<FJsonValue>> Paths;
+				for (auto* Light : Found) Paths.Add(MakeShared<FJsonValueString>(Light->GetPathName()));
+				Args.SetArrayField(TEXT("reuse"), MoveTemp(Paths));
+			}
+		}
+		return true;
+	}
+
 	static bool SetupRig(UWorld* World, const FJsonObject& Args, FJsonObject& Result, FString& Error)
 	{
 		AActor* Subject = Resolve(World, Args);
 		if (!Subject && Args.HasField(TEXT("actor"))) { Error = TEXT("找不到指定的布光对象。"); return false; }
-		FVector Center(0,0,120), Extent;
-		if (Subject) Subject->GetActorBounds(false, Center, Extent);
-		if (!ReadVector(Args, TEXT("location"), Center)) { Error = TEXT("布光中心需要三个坐标。"); return false; }
 		FString Preset = TEXT("portrait");
 		Args.TryGetStringField(TEXT("preset"), Preset);
 		const bool bSunset = Preset == TEXT("sunset");
-		if (!bSunset && Preset != TEXT("portrait")) { Error = TEXT("灯组支持 portrait 或 sunset。"); return false; }
+		const bool bStudio = Preset == TEXT("studio");
+		if (!bSunset && !bStudio && Preset != TEXT("portrait")) { Error = TEXT("灯组支持 studio、portrait 或 sunset。"); return false; }
+		FVector Center(0,0,bStudio ? 90 : 120), Extent(60,60,90);
+		if (Subject) GetSubjectBounds(Subject, Center, Extent);
+		if (!ReadVector(Args, TEXT("location"), Center)) { Error = TEXT("布光中心需要三个坐标。"); return false; }
+		auto* PaperMesh = bStudio ? LoadObject<UStaticMesh>(nullptr, TEXT("/Ue5MMDTools/Resources/StudioToon/SM_StudioSweep.SM_StudioSweep")) : nullptr;
+		if (bStudio && !PaperMesh) { Error = TEXT("缺少工作台无缝纸资产。"); return false; }
 		// 高位柔光避开正面眼部高光，夕阳将主要暖色放在轮廓光上。
-		const FRotator Angles[] = {
-			bSunset ? FRotator(-60,-22,0) : FRotator(-84,-35,0),
-			bSunset ? FRotator(-41,-166,0) : FRotator(-64,145,0),
-			bSunset ? FRotator(-28,139,0) : FRotator(-56,35,0)
-		};
+		struct FLightRecipe { FRotator Rotation; float Intensity; float Kelvin; };
+		static const FLightRecipe Studio[] = {
+			{{-35,-53,0},2.75f,5600}, {{-14,-128,0},1.18f,7100}, {{-28,127,0},1.28f,7900} };
+		static const FLightRecipe Sunset[] = {
+			{{-60,-22,0},1.25f,4100}, {{-41,-166,0},.30f,7100}, {{-28,139,0},1.55f,2800} };
+		static const FLightRecipe Portrait[] = {
+			{{-84,-35,0},2.2f,5600}, {{-64,145,0},.48f,7100}, {{-56,35,0},.85f,6000} };
+		const FLightRecipe* Recipe = bStudio ? Studio : bSunset ? Sunset : Portrait;
 		const TCHAR* Labels[] = {TEXT("MMD Key"), TEXT("MMD Fill"), TEXT("MMD Rim")};
-		const float Intensities[] = {bSunset ? 1.25f : 2.2f, bSunset ? .3f : .48f, bSunset ? 1.55f : .85f};
-		const float Temperatures[] = {bSunset ? 4100.f : 5600.f, 7100.f, bSunset ? 2800.f : 6000.f};
 		const FName Folder(*FString::Printf(TEXT("MMD/Studio_%s"), *FGuid::NewGuid().ToString().Left(6)));
 		ULevel* Level = World->GetCurrentLevel();
 		TArray<ADirectionalLight*> Previous;
@@ -252,8 +316,30 @@ namespace Scene
 				Previous.Add(Existing);
 			}
 		}
-		FScopedTransaction Transaction(NSLOCTEXT("MMDStudio", "LightRig", "设置 MMD 三点灯组"));
+		const auto SweepTag = [](const AActor* Key) { return FName(*(TEXT("MMDStudio.Sweep.") + Key->GetActorGuid().ToString())); };
+		AStaticMeshActor* Sweep = nullptr;
+		if (Previous.Num())
+		{
+			const FName Tag = SweepTag(Previous[0]);
+			for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
+			{
+				if (It->GetLevel() != Level || !It->ActorHasTag(Tag)) continue;
+				if (Sweep || !It->IsEditable() || It->IsLockLocation())
+				{ Error = TEXT("棚拍背景重复或已锁定，请检查大纲。"); return false; }
+				Sweep = *It;
+			}
+		}
+		FScopedTransaction Transaction(NSLOCTEXT("MMDStudio", "LightRig", "设置 MMD 三点灯组"), !GEditor->IsTransactionActive());
 		Level->Modify();
+		const bool bNewSweep = bStudio && !Sweep;
+		if (bNewSweep)
+		{
+			FActorSpawnParameters Params;
+			Params.ObjectFlags |= RF_Transactional;
+			Params.OverrideLevel = Level;
+			Sweep = World->SpawnActor<AStaticMeshActor>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
+			if (!Sweep) { Transaction.Cancel(); Error = TEXT("无法放置棚拍背景。"); return false; }
+		}
 		TArray<ALight*> Created;
 		TArray<TSharedPtr<FJsonValue>> Items;
 		for (int32 Index = 0; Index < 3; ++Index)
@@ -262,12 +348,13 @@ namespace Scene
 			Params.ObjectFlags |= RF_Transactional;
 			Params.OverrideLevel = Level;
 			// 方向光可直接使用 UE 的照度单位。所有灯均可在大纲中独立编辑。
-			const FVector Local = -Angles[Index].Vector() * 260.;
+			const FVector Local = -Recipe[Index].Rotation.Vector() * 260.;
 			const FVector Offset = Subject ? Subject->GetActorQuat().RotateVector(Local) : Local;
 			ALight* Light = Previous.IsEmpty() ? World->SpawnActor<ADirectionalLight>(Center + Offset, FRotator::ZeroRotator, Params) : Previous[Index];
 			if (!Light)
 			{
 				for (ALight* Existing : Created) World->EditorDestroyActor(Existing, true);
+				if (bNewSweep) World->EditorDestroyActor(Sweep, true);
 				Transaction.Cancel(); Error = TEXT("生成灯组失败。"); return false;
 			}
 			if (Previous.IsEmpty())
@@ -278,14 +365,15 @@ namespace Scene
 				Light->SetFolderPath(Folder);
 			}
 			Light->Modify();
+			Light->Tags.AddUnique(LightRoles[Index]);
 			ULightComponent* Component = Light->GetLightComponent();
 			Component->Modify();
 			Component->SetMobility(EComponentMobility::Movable);
 			// 方向光类默认带有俯角，生成后按世界方向设置，避免重复俯转。
 			Light->SetActorLocationAndRotation(Center + Offset, (-Offset).Rotation());
-			Component->SetIntensity(Intensities[Index]);
+			Component->SetIntensity(Recipe[Index].Intensity);
 			Component->SetUseTemperature(true);
-			Component->SetTemperature(Temperatures[Index]);
+			Component->SetTemperature(Recipe[Index].Kelvin);
 			Component->SetCastShadows(Index == 0);
 			auto* Sun = CastChecked<UDirectionalLightComponent>(Component);
 			Sun->LightSourceAngle = Index == 0 ? (bSunset ? 2.f : 6.f) : 10.f;
@@ -294,6 +382,34 @@ namespace Scene
 			TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
 			Describe(Light, *Item);
 			Items.Add(MakeShared<FJsonValueObject>(Item));
+		}
+		if (Sweep)
+		{
+			Sweep->Modify();
+			auto* Sheet = Sweep->GetStaticMeshComponent();
+			Sheet->Modify();
+			if (bNewSweep)
+			{
+				auto* Key = Previous.IsEmpty() ? Created[0] : Previous[0];
+				Sweep->Tags.Add(SweepTag(Key));
+				Sweep->SetActorLabel(TEXT("MMD · 无缝背景纸"));
+				Sweep->SetFolderPath(Key->GetFolderPath());
+				Sheet->SetMobility(EComponentMobility::Movable);
+				Sheet->SetStaticMesh(PaperMesh);
+				Sheet->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				Sheet->SetCanEverAffectNavigation(false);
+				Sheet->SetCastShadow(false);
+			}
+			if (bStudio)
+			{
+				const double HalfHeight = Extent.Z > 1 ? Extent.Z : 90.;
+				const FRotator Rotation(0, Subject ? Subject->GetActorRotation().Yaw : 0, 0);
+				Sweep->SetActorTransform(FTransform(Rotation, Center - FVector(0,0,HalfHeight + .5), FVector(HalfHeight / 90.)));
+			}
+			Sheet->SetVisibility(bStudio);
+			Sweep->SetActorHiddenInGame(!bStudio);
+			Sweep->PostEditChange();
+			Result.SetStringField(TEXT("backdrop"), Sweep->GetPathName());
 		}
 		Result.SetArrayField(TEXT("lights"), Items);
 		GEditor->RedrawLevelEditingViewports();
@@ -346,12 +462,18 @@ namespace Scene
 		Args.TryGetStringField(TEXT("shot"), Shot);
 		if (Shot != TEXT("full") && Shot != TEXT("portrait")) { Error = TEXT("景别支持 full 或 portrait。"); return false; }
 		FVector Center, Extent;
-		Subject->GetActorBounds(false, Center, Extent);
+		GetSubjectBounds(Subject, Center, Extent);
 		if (Extent.Z < 1) { Error = TEXT("当前对象没有有效的角色范围。"); return false; }
 		const bool bPortrait = Shot == TEXT("portrait");
-		if (bPortrait) Center.Z += Extent.Z * .64;
+		if (bPortrait)
+		{
+			// 取上半身，保留头顶和肩线。展开的手臂与长发不拉远半身镜头。
+			Center.Z += Extent.Z * .56;
+			const double UpperWidth = Extent.Z * .54;
+			Extent = FVector(FMath::Min(Extent.X, UpperWidth), FMath::Min(Extent.Y, UpperWidth), Extent.Z * .44);
+		}
 		const FVector Direction = Subject->GetActorQuat().GetRightVector();
-		FScopedTransaction Transaction(NSLOCTEXT("MMDStudio", "Camera", "添加 MMD 电影机"));
+		FScopedTransaction Transaction(NSLOCTEXT("MMDStudio", "Camera", "添加 MMD 电影机"), !GEditor->IsTransactionActive());
 		FActorSpawnParameters Params;
 		Params.OverrideLevel = World->GetCurrentLevel();
 		Params.ObjectFlags |= RF_Transactional;
@@ -374,8 +496,8 @@ namespace Scene
 		Camera->Modify();
 		Lens->Modify();
 		Lens->SetCurrentFocalLength(45.f);
-		const double Distance = bPortrait ? Extent.Z * 2.1 : MMDGetBoundsFramingDistance(
-			FBox::BuildAABB(Center, Extent), Direction, Lens->AspectRatio, Lens->GetHorizontalFieldOfView());
+		const double Distance = MMDGetBoundsFramingDistance(FBox::BuildAABB(Center, Extent), Direction,
+			Lens->AspectRatio, Lens->GetHorizontalFieldOfView(), bPortrait ? 1.09 : 1.18);
 		Camera->SetActorLocationAndRotation(Center + Direction * Distance, (-Direction).Rotation());
 		FCameraFocusSettings Focus;
 		Focus.ManualFocusDistance = Distance;
@@ -386,11 +508,78 @@ namespace Scene
 		Describe(Camera, Result);
 		return true;
 	}
+
+	static bool StudioShot(UWorld* World, AActor* Subject, FJsonObject Setup, FJsonObject& Result, FString& Error)
+	{
+		auto* Body = Subject->FindComponentByClass<USkeletalMeshComponent>();
+		if (!Body || !Body->GetSkeletalMeshAsset()) { Error = TEXT("请先选中一位角色。"); return false; }
+		const bool bKeepSelection = Subject->IsSelected() && GEditor->GetSelectedActorCount() == 1;
+		if (!FindSetup(World, Setup, true, true, Error)) return false;
+		FJsonObject Look, Status;
+		if (!MMDStudioLooks::Execute(World, TEXT("look.status"), Look, Status, Error)) return false;
+		// 已设置过的档位（包括已停用的覆盖）、局部材质和舞台预设都保持原样。
+		if (!Status.HasField(TEXT("grade_actor"))) Look.SetStringField(TEXT("preset"), TEXT("daylight"));
+		if (!Status.HasField(TEXT("lighting_actor"))) Look.SetStringField(TEXT("quality"), TEXT("lumen"));
+		const bool bStyle = !Body->GetAssetUserData<UMMDStudioStyleState>() && !Body->GetAssetUserData<UMMDStageMaterialState>()
+			&& !Body->OverrideMaterials.ContainsByPredicate([](const auto& Material) { return Material != nullptr; });
+		Setup.SetStringField(TEXT("actor"), Subject->GetPathName());
+		Setup.SetStringField(TEXT("preset"), TEXT("studio"));
+		Setup.SetStringField(TEXT("shot"), TEXT("full"));
+		Setup.SetBoolField(TEXT("keep_selection"), true);
+		const auto Compose = [&]()
+		{
+			if (bStyle)
+			{
+				FJsonObject Style;
+				Style.SetStringField(TEXT("actor"), Subject->GetPathName());
+				Style.SetStringField(TEXT("preset"), TEXT("cel"));
+				if (!MMDStudioMaterials::Execute(TEXT("material.style"), Style, Result, Error)) return false;
+			}
+			Result.SetBoolField(TEXT("styled"), bStyle);
+			if (!SetupRig(World, Setup, Result, Error) || !Frame(World, Subject, Setup, Result, Error)) return false;
+			if ((Look.HasField(TEXT("preset")) || Look.HasField(TEXT("quality")))
+				&& !MMDStudioLooks::Execute(World, TEXT("look.apply"), Look, Status, Error)) return false;
+			Result.SetStringField(TEXT("grade"), Status.GetStringField(TEXT("preset")));
+			Result.SetStringField(TEXT("quality"), Status.GetStringField(TEXT("quality")));
+			const auto* Sequence = ULevelSequenceEditorBlueprintLibrary::GetCurrentLevelSequence();
+			if (Sequence && Sequence->GetMovieScene() && !Sequence->GetMovieScene()->IsReadOnly()
+				&& ULevelSequenceEditorBlueprintLibrary::GetFocusedLevelSequence() == Sequence)
+			{
+				const auto* Cuts = Sequence->GetMovieScene()->GetCameraCutTrack();
+				if (!Cuts || Cuts->GetAllSections().IsEmpty())
+				{
+					FJsonObject Bind;
+					Bind.SetStringField(TEXT("actor"), Result.GetStringField(TEXT("actor")));
+					if (!MMDStudioProduction::Execute(TEXT("sequence.camera"), Bind, Result, Error)) return false;
+				}
+			}
+			return true;
+		};
+		FGuid Id;
+		{
+			FScopedTransaction Batch(TEXT("MMDStudio"), NSLOCTEXT("MMDStudio", "Shoot", "MMD Studio · 一键试拍"), Subject);
+			if (!Batch.IsOutstanding() || !GUndo) { Error = TEXT("当前编辑器不能创建可撤销的试拍。"); return false; }
+			Id = GUndo->GetContext().TransactionId;
+			if (Compose())
+			{
+				if (bKeepSelection && (!Subject->IsSelected() || GEditor->GetSelectedActorCount() != 1)) Select(Subject);
+				return true;
+			}
+		}
+		// Cancel 只丢弃撤销记录。失败时核对本次事务 ID 后再回滚，防止撤回上一步编辑。
+		if (Id.IsValid() && GEditor->Trans && GEditor->Trans->GetUndoContext().TransactionId == Id)
+		{
+			if (!GEditor->UndoTransaction(false)) Error += TEXT(" 回滚未完成，请检查工作台对象。");
+		}
+		Result = FJsonObject();
+		return false;
+	}
 }
 
 bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result, FString& Error)
 {
-	if (!IsInGameThread() || !GEditor || GEditor->PlayWorld || GEditor->IsTransactionActive())
+	// 首次绑定切镜后 Sequencer 可能在帧末才提交事务。视口对齐只改变观察位置，不写关卡。
+	if (!IsInGameThread() || !GEditor || GEditor->PlayWorld || (GEditor->IsTransactionActive() && Action != TEXT("viewport.look")))
 	{ Error = TEXT("请先结束 PIE 或当前编辑操作。"); return false; }
 	UWorld* World = GEditor->GetEditorWorldContext().World();
 	if (!World || !World->GetCurrentLevel()) { Error = TEXT("没有打开编辑关卡。"); return false; }
@@ -398,18 +587,31 @@ bool Execute(const FString& Action, const FJsonObject& Args, FJsonObject& Result
 	if (Action == TEXT("asset.search")) return Scene::Search(Args, Result, Error);
 	if (Action == TEXT("viewport.look")) return Scene::Look(World, Args, Result, Error);
 	if (Action == TEXT("viewport.capture")) return Scene::Capture(Result, Error);
+	if (Action.StartsWith(TEXT("look."))) return MMDStudioLooks::Execute(World, Action, Args, Result, Error);
 	if (FLevelUtils::IsLevelLocked(World->GetCurrentLevel())) { Error = TEXT("当前层级已锁定。"); return false; }
 	if (Action == TEXT("actor.spawn")) return Scene::Spawn(World, Args, Result, Error);
-	if (Action == TEXT("light.rig")) return Scene::SetupRig(World, Args, Result, Error);
+	const bool bCamera = Action == TEXT("camera.frame");
+	const bool bRig = Action == TEXT("light.rig");
+	if (bRig || bCamera || Action == TEXT("scene.studio"))
+	{
+		FJsonObject Setup = Args;
+		bool bReuse = false;
+		Args.TryGetBoolField(TEXT("reuse_level"), bReuse);
+		if (bReuse && !Scene::FindSetup(World, Setup, bCamera, bRig, Error)) return false;
+		if (bRig) return Scene::SetupRig(World, Setup, Result, Error);
+		AActor* Subject = Scene::Resolve(World, Args);
+		if (!Subject || !Subject->IsEditable() || FLevelUtils::IsLevelLocked(Subject->GetLevel()))
+		{ Error = TEXT("请先选中一个可编辑的角色。"); return false; }
+		return bCamera ? Scene::Frame(World, Subject, Setup, Result, Error) : Scene::StudioShot(World, Subject, Setup, Result, Error);
+	}
 	if (Action.StartsWith(TEXT("material."))) return MMDStudioMaterials::Execute(Action, Args, Result, Error);
 	if (Action.StartsWith(TEXT("physics."))) return MMDStudioPhysics::Execute(Action, Args, Result, Error);
 	if (Action.StartsWith(TEXT("sequence.")) || Action.StartsWith(TEXT("motion.")) || Action == TEXT("render.queue")) return MMDStudioProduction::Execute(Action, Args, Result, Error);
 	const bool bLight = Action == TEXT("light.set");
-	if (!bLight && Action != TEXT("actor.select") && Action != TEXT("actor.transform") && Action != TEXT("camera.frame") && Action != TEXT("camera.set"))
+	if (!bLight && Action != TEXT("actor.select") && Action != TEXT("actor.transform") && Action != TEXT("camera.set"))
 	{ Error = TEXT("未注册的工作台操作。"); return false; }
 	AActor* Actor = Scene::Resolve(World, Args);
 	if (!Actor || !Actor->IsEditable() || FLevelUtils::IsLevelLocked(Actor->GetLevel())) { Error = TEXT("请选中一个可编辑对象，或传入完整 actor 路径。"); return false; }
-	if (Action == TEXT("camera.frame")) return Scene::Frame(World, Actor, Args, Result, Error);
 	if (Action == TEXT("camera.set")) return Scene::AdjustCamera(Actor, Args, Result, Error);
 	if (Action == TEXT("actor.select")) Scene::Select(Actor);
 	else

@@ -44,6 +44,9 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Tests/AutomationEditorCommon.h"
+#include "MovieSceneTrack.h"
+#include "Stage/MMDStudioStyleState.h"
 #endif
 
 // 和网格导入器使用同一份包名规则，导入前检查它将写入的固定目录。
@@ -79,7 +82,9 @@ static bool SaveNewDependencies(const FString& Root)
 	return Packages.IsEmpty() || UEditorLoadingAndSavingUtils::SavePackages(Packages, true);
 }
 
-static FString Place(USkeletalMesh* Mesh, ULevel* RequestedLevel)
+static FString ImportVMD(const FString& File, UWorld& World, const PMXDatas* Parsed = nullptr);
+
+static FString Place(USkeletalMesh* Mesh, ULevel* RequestedLevel, const FString& Motion, const PMXDatas* Parsed = nullptr)
 {
 	if (!Mesh || !Mesh->GetSkeleton()) return TEXT("PMX 导入失败，请查看输出日志。");
 	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
@@ -89,6 +94,14 @@ static FString Place(USkeletalMesh* Mesh, ULevel* RequestedLevel)
 	FString Error;
 	Args.SetStringField(TEXT("asset"), Mesh->GetPathName());
 	if (!MMDStudio::Execute(TEXT("actor.spawn"), Args, Result, Error)) return Error + TEXT("  ") + Mesh->GetPathName();
+	if (!Motion.IsEmpty())
+	{
+		const AMMDActor* Actor = GEditor->GetSelectedActorCount() == 1 ? GEditor->GetSelectedActors()->GetTop<AMMDActor>() : nullptr;
+		if (!Actor || Actor->GetPathName() != Result.GetStringField(TEXT("actor")) || Actor->GetLevel() != RequestedLevel
+			|| Actor->GetMeshComponent()->GetSkeletalMeshAsset() != Mesh)
+			return TEXT("已放入角色。选择已改变，请选中该角色后再拖入动作。");
+		return TEXT("已放入角色 · ") + ImportVMD(Motion, *World, Parsed);
+	}
 	return TEXT("已放入角色，拖入动作即可自动创建序列。");
 }
 
@@ -146,7 +159,7 @@ static FString AddFacial(const VMDData& Data, const FMMDAnimationImportContext& 
 	return TEXT("已在当前片段使用表情副本 ") + Copy->GetName();
 }
 
-static FString AddMotion(const FString& File, const VMDData& Data, AActor* Actor, USkeletalMeshComponent* Component)
+static FString AddMotion(const FString& File, const VMDData& Data, AActor* Actor, USkeletalMeshComponent* Component, const PMXDatas* Parsed)
 {
 	USkeletalMesh* Mesh = Component ? Component->GetSkeletalMeshAsset() : nullptr;
 	if (!Mesh || !Mesh->GetSkeleton()) return TEXT("请先在关卡中选中一个带骨骼网格的角色。");
@@ -155,7 +168,7 @@ static FString AddMotion(const FString& File, const VMDData& Data, AActor* Actor
 		if (auto* MMD = Cast<AMMDActor>(Actor)) PMX = MMD->SourcePMXFilePath;
 	FMMDAnimationImportContext Context;
 	FMMDAnimationImportReport Report;
-	if (!TMMDMeshBuilder::BuildAnimationImportContext(Mesh, TMMDMeshBuilder::GetOrParsePMXData(PMX), PMX, File, Context, &Report))
+	if (!TMMDMeshBuilder::BuildAnimationImportContext(Mesh, Parsed ? Parsed : TMMDMeshBuilder::GetOrParsePMXData(PMX), PMX, File, Context, &Report))
 		return TEXT("无法建立该角色的 VMD 导入上下文。");
 	if (Data.BoneKeyframes.IsEmpty()) return AddFacial(Data, Context, Component);
 	UAnimSequence* Animation = TMMDMeshBuilder::BuildVMDAnimation(Data, Context, FMMDAnimationImportSettings(), &Report);
@@ -169,7 +182,7 @@ static FString AddMotion(const FString& File, const VMDData& Data, AActor* Actor
 	return TEXT("已添加动作 · ") + Animation->GetName();
 }
 
-static FString ImportVMD(const FString& File, UWorld& World)
+static FString ImportVMD(const FString& File, UWorld& World, const PMXDatas* Parsed)
 {
 	TVMDParser Parser;
 	if (!Parser.ParseVMDFile(File)) return TEXT("无法解析 VMD 文件。");
@@ -187,7 +200,7 @@ static FString ImportVMD(const FString& File, UWorld& World)
 		}
 	}
 	TArray<FString> Messages;
-	if (!Data.BoneKeyframes.IsEmpty() || !Data.MorphKeyframes.IsEmpty()) Messages.Add(AddMotion(File, Data, Actor, Mesh));
+	if (!Data.BoneKeyframes.IsEmpty() || !Data.MorphKeyframes.IsEmpty()) Messages.Add(AddMotion(File, Data, Actor, Mesh, Parsed));
 	if (!Data.CameraKeyframes.IsEmpty())
 	{
 		ULevelSequence* Current = FEditor::GetCurrentLevelSequence();
@@ -224,27 +237,28 @@ public:
 				{
 					if (Assets.Num() == 1) AddAsset(Assets[0]);
 				})
-				[SNew(SButton).HAlign(HAlign_Center).ContentPadding(FMargin(12,16))
+				[SNew(SButton).HAlign(HAlign_Center).ContentPadding(FMargin(12,14))
+					.IsEnabled_Lambda([this]() { return !ImportHandle; })
 					.ButtonColorAndOpacity(FLinearColor(.12f,.43f,.78f))
 					.OnClicked_Lambda([this]()
 					{
 						TArray<FString> Files;
 						IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
 						if (Desktop && Desktop->OpenFileDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(AsShared()),
-							TEXT("选择模型或动作"), TEXT(""), TEXT(""), TEXT("MMD (*.pmx;*.vmd)|*.pmx;*.vmd"), 0, Files) && Files.Num() == 1)
-							ImportFile(Files[0]);
+							TEXT("选择角色、动作或两者一起导入"), TEXT(""), TEXT(""), TEXT("MMD (*.pmx;*.vmd)|*.pmx;*.vmd"), EFileDialogFlags::Multiple, Files))
+							ImportFiles(Files);
 						return FReply::Handled();
 					})
 					[SNew(SVerticalBox)
 						+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
 						[SNew(STextBlock).Font(FAppStyle::GetFontStyle("BoldFont")).Text_Lambda([this]()
 						{
-							if (ImportHandle) return FText::FromString(TEXT("正在导入模型…"));
+							if (ImportHandle) return ImportHandle->GetProgressText();
 							const bool bActor = GEditor && GEditor->GetSelectedActorCount() == 1 && GEditor->GetSelectedActors()->GetTop<AMMDActor>();
 							return FText::FromString(bActor ? TEXT("拖入动作或点击选择文件") : TEXT("拖入角色或点击选择文件"));
 						})]
 						+ SVerticalBox::Slot().AutoHeight().Padding(0,5,0,0)
-						[SNew(STextBlock).AutoWrapText(true).Justification(ETextJustify::Center).Text(FText::FromString(TEXT("PMX、VMD 或内容浏览器中的资产")))]]]]
+						[SNew(STextBlock).AutoWrapText(true).Justification(ETextJustify::Center).Text(FText::FromString(TEXT("可同时拖入一个 PMX 和一个 VMD")))]]]]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(STextBlock).AutoWrapText(true).Margin(FMargin(0,6)).Text_Lambda([this](){return FText::FromString(Status);})
 				.Visibility_Lambda([this](){return Status.IsEmpty()?EVisibility::Collapsed:EVisibility::Visible;})]];
@@ -260,8 +274,7 @@ public:
 	{
 		auto Op = Event.GetOperationAs<FExternalDragOperation>();
 		if (!Op || !Op->HasFiles() || !Op->GetFiles().ContainsByPredicate(Recognizes)) return FReply::Unhandled();
-		if (Op->GetFiles().Num() == 1) ImportFile(Op->GetFiles()[0]);
-		else Status = TEXT("请每次只拖入一个文件。");
+		ImportFiles(Op->GetFiles());
 		return FReply::Handled();
 	}
 
@@ -277,7 +290,7 @@ private:
 			Status = Result.HasField(TEXT("warning")) ? Result.GetStringField(TEXT("warning")) : TEXT("已载入 · ") + Asset.AssetName.ToString();
 	}
 
-	void ImportFile(const FString& Input)
+	void ImportFiles(TConstArrayView<FString> Files)
 	{
 		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
 		if (ImportHandle) Status = TEXT("正在导入 PMX，请等待完成后再拖入下一个文件。");
@@ -285,11 +298,18 @@ private:
 			Status = TEXT("请退出运行或编辑操作，并解锁当前层级。");
 		else
 		{
-			FString File = FPaths::ConvertRelativePathToFull(Input);
-			FPaths::NormalizeFilename(File);
-			if (!FPaths::FileExists(File)) Status = TEXT("源文件不存在。");
-			else if (File.EndsWith(TEXT(".pmx"), ESearchCase::IgnoreCase)) ImportPMX(File, *World->GetCurrentLevel());
-			else Status = ImportVMD(File, *World);
+			FString Model, Motion;
+			for (const FString& Input : Files)
+			{
+				const bool bPMX = Input.EndsWith(TEXT(".pmx"), ESearchCase::IgnoreCase);
+				FString& File = bPMX ? Model : Motion;
+				if (!Recognizes(Input) || !File.IsEmpty()) { Status = TEXT("每次可选一个 PMX、一个 VMD，或两者一起。"); return; }
+				File = FPaths::ConvertRelativePathToFull(Input);
+				FPaths::NormalizeFilename(File);
+				if (!FPaths::FileExists(File)) { Status = TEXT("找不到文件  ") + FPaths::GetCleanFilename(File); return; }
+			}
+			if (!Model.IsEmpty()) ImportPMX(Model, *World->GetCurrentLevel(), Motion);
+			else if (!Motion.IsEmpty()) Status = ImportVMD(Motion, *World);
 		}
 	}
 
@@ -299,7 +319,7 @@ private:
 	FString Status;
 	TSharedPtr<FMMDAsyncMeshImportHandle> ImportHandle;
 
-	void ImportPMX(const FString& File, ULevel& Level)
+	void ImportPMX(const FString& File, ULevel& Level, const FString& Motion)
 	{
 		const FString Name = FixMMDName(FPaths::GetBaseFilename(File), FString());
 		const FString Root = TEXT("/Game/MMDModels/") + Name;
@@ -311,7 +331,7 @@ private:
 			USkeletalMesh* Existing = LoadObject<USkeletalMesh>(nullptr, *ObjectPath, nullptr, LOAD_NoWarn);
 			if (Existing && !SourcePath(Existing).IsEmpty() && FPaths::IsSamePath(File, SourcePath(Existing)))
 			{
-				Status = TEXT("复用已有资产。") + Place(Existing, &Level);
+				Status = TEXT("复用已有资产。") + Place(Existing, &Level, Motion);
 				return;
 			}
 		}
@@ -323,11 +343,14 @@ private:
 		}
 		TWeakPtr<SFileDrop> Weak = SharedThis(this);
 		const TWeakObjectPtr<ULevel> Target(&Level);
+		const TWeakObjectPtr<ULevelSequence> Sequence(FEditor::GetCurrentLevelSequence());
 		ImportHandle = TMMDMeshBuilder::ImportSkeletalMeshFromPMXAsync(File, Root, Name,
-			[Weak, Target, Root](USkeletalMesh* Mesh, const PMXDatas*)
+			[Weak, Target, Root, Sequence, Motion](USkeletalMesh* Mesh, const PMXDatas* Parsed)
 			{
 				const bool bSaved = !Mesh || SaveNewDependencies(Root);
-				FString Message = Place(Mesh, Target.Get());
+				const bool bChanged = !Motion.IsEmpty() && (Sequence.IsStale() || Sequence.Get() != FEditor::GetCurrentLevelSequence());
+				FString Message = Place(Mesh, Target.Get(), bChanged ? FString() : Motion, Parsed);
+				if (bChanged) Message += TEXT(" 当前序列已切换，请重新拖入 VMD。");
 				if (!bSaved) Message += TEXT(" 材质或贴图未能全部保存，请检查输出日志并保存模型目录。");
 				if (TSharedPtr<SFileDrop> Panel = Weak.Pin())
 				{
@@ -372,12 +395,45 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 	if (!TestTrue(TEXT("真实拖放测试需要空闲的编辑器和未打开序列的关卡"), GEditor && !IsRunningCommandlet()
 		&& !GEditor->PlayWorld && GEditor->GetEditorWorldContext().World() && !FEditor::GetCurrentLevelSequence())) return false;
 	PMX = FPaths::ConvertRelativePathToFull(PMX);
+	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioTrialShot")))
+	{
+		if (!TestTrue(TEXT("试拍流程仅在隔离进程的空关卡中测试"), FApp::IsUnattended()
+			&& FParse::Param(FCommandLine::Get(), TEXT("MMDStudioTestSandbox"))
+			&& FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPairedImport"))
+			&& FParse::Param(FCommandLine::Get(), TEXT("NoRestoreOpenAssetTabs"))
+			&& FAutomationEditorCommonUtils::CreateNewMap())) return false;
+	}
 	const FString Root = TEXT("/Game/MMDModels/") + FixMMDName(FPaths::GetBaseFilename(PMX), FString());
 	if (!TestTrue(TEXT("测试模型资产目录有效"), FPackageName::IsValidLongPackageName(Root))) return false;
+	struct FImportMount
+	{
+		FString Path, Directory;
+		~FImportMount() { if (!Path.IsEmpty()) FPackageName::UnRegisterMountPoint(Path, Directory); }
+	};
+	const auto Mount = MakeShared<FImportMount>();
+	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioTestSandbox")))
+	{
+		if (!TestFalse(TEXT("只在未占用的模型名下测试"), FPaths::DirectoryExists(FPackageName::LongPackageNameToFilename(Root))
+			|| FPackageName::MountPointExists(Root + TEXT("/")) || FAssetRegistryModule::GetRegistry().HasAssets(FName(*Root), true))) return false;
+		// 注册挂载点会创建目录。挂在模型目录的上一级，保持新模型名尚未占用。
+		if (!TestTrue(TEXT("仅限独立后台测试进程"), FApp::IsUnattended() && FParse::Param(FCommandLine::Get(), TEXT("NoRestoreOpenAssetTabs")))) return false;
+		Mount->Path = TEXT("/Game/MMDModels/");
+		Mount->Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("StudioTests/Import") / FGuid::NewGuid().ToString(EGuidFormats::Digits)) + TEXT("/");
+		FPackageName::RegisterMountPoint(Mount->Path, Mount->Directory);
+		if (!TestTrue(TEXT("测试网格写入 Saved"), FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(
+			FPackageName::LongPackageNameToFilename(Root / TEXT("Model/Test"))), Mount->Directory))) return false;
+	}
 	AddInfo(TEXT("[MMDStudio.FileDrop] ModelRoot=") + FPaths::ConvertRelativePathToFull(FPackageName::LongPackageNameToFilename(Root)));
 	const TSharedRef<SFileDrop> Panel = SNew(SFileDrop);
 	const TWeakObjectPtr<ULevel> Level(GEditor->GetEditorWorldContext().World()->GetCurrentLevel());
-	if (!TestTrue(TEXT("外部 PMX 拖入"), DropExternalFile(*Panel, PMX))) return false;
+	const double Start = FPlatformTime::Seconds();
+	const bool bPair = FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPairedImport"));
+	if (bPair)
+	{
+		const FDragDropEvent Event(FPointerEvent(), FExternalDragOperation::NewFiles({VMD, PMX}));
+		if (!TestTrue(TEXT("同时拖入动作和模型"), Panel->OnDrop(FGeometry(), Event).IsEventHandled())) return false;
+	}
+	else if (!TestTrue(TEXT("外部 PMX 拖入"), DropExternalFile(*Panel, PMX))) return false;
 	const bool bReuse = FParse::Param(FCommandLine::Get(), TEXT("MMDStudioReuseTest"));
 	if (bReuse && !TestTrue(TEXT("同源模型复用磁盘资产"), !Panel->ImportHandle && Panel->Status.StartsWith(TEXT("复用已有资产")))) return false;
 	if (!bReuse && !Panel->ImportHandle)
@@ -386,7 +442,9 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	const double Deadline = FPlatformTime::Seconds() + 300.0;
-	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Panel, Level, PMX, VMD, Deadline, Subject = TWeakObjectPtr<AMMDActor>(), MotionDeadline = 0.0]() mutable
+	ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this, Panel, Level, PMX, VMD, Deadline, Start, Mount, bPair,
+		Subject = TWeakObjectPtr<AMMDActor>(), MotionDeadline = 0.0, Trial = 0, Title = FString(), CameraPath = FString(),
+		OriginalClip = TWeakObjectPtr<UMovieSceneSkeletalAnimationSection>()]() mutable
 	{
 		if (Panel->ImportHandle)
 		{
@@ -399,6 +457,7 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 		if (!TestTrue(TEXT("测试过程中仍在原关卡"), Level.IsValid() && World && Level.Get() == World->GetCurrentLevel())) return true;
 		if (MotionDeadline == 0.0)
 		{
+			AddInfo(FString::Printf(TEXT("[MMDStudio.FileDrop] %s=%.3f"), bPair ? TEXT("pair_ready_ms") : TEXT("pmx_ready_ms"), (FPlatformTime::Seconds() - Start) * 1000.0));
 			AMMDActor* Actor = GEditor->GetSelectedActorCount() == 1 ? GEditor->GetSelectedActors()->GetTop<AMMDActor>() : nullptr;
 			if (!TestTrue(TEXT("导入后在原关卡仅选中新增 MMD 角色。") + Panel->Status, Actor && Actor->GetLevel() == Level.Get())) return true;
 			USkeletalMesh* Mesh = Actor->GetMeshComponent()->GetSkeletalMeshAsset();
@@ -439,15 +498,74 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 				TestTrue(TEXT("带贴图测试模型保留材质和底图"), MaterialCount == Mesh->GetMaterials().Num() && TextureCount > 0);
 			if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioReuseTest"))) return true;
 			AddInfo(FString::Printf(TEXT("[MMDStudio.FileDrop] Actor=%s Mesh=%s Rigids=%d"), *Actor->GetPathName(), *Mesh->GetPathName(), Meta->ModelDataAsset->Rigids.Num()));
-			if (!TestNull(TEXT("不向用户已打开的序列写入测试动作"), FEditor::GetCurrentLevelSequence())) return true;
 			Subject = Actor;
-			if (!TestTrue(TEXT("外部 VMD 拖入"), DropExternalFile(*Panel, VMD))) return true;
+			if (!bPair)
+			{
+				if (!TestNull(TEXT("不向用户已打开的序列写入测试动作"), FEditor::GetCurrentLevelSequence())) return true;
+				const double MotionStart = FPlatformTime::Seconds();
+				if (!TestTrue(TEXT("外部 VMD 拖入"), DropExternalFile(*Panel, VMD))) return true;
+				AddInfo(FString::Printf(TEXT("[MMDStudio.FileDrop] vmd_apply_ms=%.3f"), (FPlatformTime::Seconds() - MotionStart) * 1000.0));
+			}
 			MotionDeadline = FPlatformTime::Seconds() + 15.0;
 			return false;
 		}
 		if (!TestTrue(TEXT("VMD 导入后角色仍在关卡"), Subject.IsValid() && Subject->GetLevel() == Level.Get())) return true;
 		ULevelSequence* Sequence = FEditor::GetCurrentLevelSequence();
 		USkeletalMeshComponent* Component = Subject->GetMeshComponent();
+		if (Trial > 0)
+		{
+			if (!TestNotNull(TEXT("试拍未关闭 Sequencer"), Sequence)) return true;
+			if (GEditor->IsTransactionActive())
+			{
+				if (FPlatformTime::Seconds() < MotionDeadline) return false;
+				AddError(TEXT("等待 Sequencer 结束编辑超时 · ") + GEditor->GetTransactionName().ToString());
+				return true;
+			}
+			UMovieSceneTrack* Track = Sequence->GetMovieScene()->GetCameraCutTrack();
+			AddInfo(FString::Printf(TEXT("试拍步骤 %d · %s"), Trial, *GEditor->GetTransactionName().ToString()));
+			if (Trial == 1)
+			{
+				TestTrue(TEXT("首次试拍后角色仍是唯一选择"), Subject->IsSelected() && GEditor->GetSelectedActorCount() == 1);
+				if (!TestEqual(TEXT("没有额外撤销层"), GEditor->GetTransactionName().ToString(), Title)
+					|| !TestTrue(TEXT("撤销试拍"), GEditor->UndoTransaction())) return true;
+			}
+			else if (Trial == 2)
+			{
+				TestTrue(TEXT("还原空切镜"), !Track || Track->GetAllSections().IsEmpty());
+				TestFalse(TEXT("还原角色原材质"), Component->GetAssetUserData<UMMDStudioStyleState>() != nullptr);
+				TestTrue(TEXT("保留导入动作"), OriginalClip.IsValid() && FacialTarget(Sequence, Component) == OriginalClip.Get());
+				if (!TestTrue(TEXT("重做试拍"), GEditor->RedoTransaction())) return true;
+			}
+			else
+			{
+				FJsonObject Args, Result;
+				FString Why;
+				if (Trial == 3)
+				{
+					if (!TestTrue(TEXT("重做试拍恢复一个切镜"), Track && Track->GetAllSections().Num() == 1)) return true;
+					const auto* Cut = Track->GetAllSections()[0];
+					Args.SetStringField(TEXT("actor"), Subject->GetPathName());
+					if (!MMDStudio::Execute(TEXT("scene.studio"), Args, Result, Why)) { AddError(Why); return true; }
+					TestTrue(TEXT("保留原切镜和材质"), !Result.GetBoolField(TEXT("styled")) && !Result.HasField(TEXT("binding"))
+						&& Track->GetAllSections().Num() == 1 && Track->GetAllSections()[0] == Cut && CameraPath == Result.GetStringField(TEXT("actor")));
+				}
+				else
+				{
+					Args.SetStringField(TEXT("actor"), CameraPath);
+					Args.SetBoolField(TEXT("game"), true);
+					if (!GUsingNullRHI && !MMDStudio::Execute(TEXT("viewport.look"), Args, Result, Why)) AddError(Why);
+					Args = FJsonObject();
+					Args.SetNumberField(TEXT("frame"), 60);
+					if (!MMDStudio::Execute(TEXT("sequence.seek"), Args, Result, Why)) AddError(Why);
+					// 编辑器的撤销、重做会清除选择，下一项面板测试需要明确选中已导入角色。
+					GEditor->SelectNone(false, true);
+					GEditor->SelectActor(Subject.Get(), true, true);
+					return true;
+				}
+			}
+			++Trial;
+			return false;
+		}
 		UMovieSceneSkeletalAnimationSection* Clip = FacialTarget(Sequence, Component);
 		if (!Clip && FPlatformTime::Seconds() < MotionDeadline) return false;
 		if (!TestNotNull(TEXT("当前序列中存在绑定到导入角色的动作片段。") + Panel->Status, Clip)) return true;
@@ -460,6 +578,25 @@ bool FMMDStudioFileDropTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("保留唯一选中的导入角色"), GEditor->GetSelectedActorCount() == 1 && Subject->IsSelected());
 		AddInfo(FString::Printf(TEXT("[MMDStudio.FileDrop] Motion=%s Sequence=%s Duration=%.3fs"),
 			*Motion->GetPathName(), *Sequence->GetPathName(), Motion->GetPlayLength()));
+		if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioTrialShot")))
+		{
+			FJsonObject Args, Result;
+			FString Why;
+			if (!MMDStudio::Execute(TEXT("scene.studio"), Args, Result, Why)) { AddError(Why); return true; }
+			auto* Track = Sequence->GetMovieScene()->GetCameraCutTrack();
+			if (!TestTrue(TEXT("一键绑定相机并配置默认材质、Lumen 和清昼"), Track && Track->GetAllSections().Num() == 1
+				&& Result.HasField(TEXT("binding")) && Result.GetBoolField(TEXT("styled"))
+				&& Result.GetStringField(TEXT("quality")) == TEXT("lumen") && Result.GetStringField(TEXT("grade")) == TEXT("daylight"))) return true;
+			CameraPath = Result.GetStringField(TEXT("actor"));
+			Args.SetStringField(TEXT("actor"), CameraPath);
+			if (!GUsingNullRHI && !MMDStudio::Execute(TEXT("viewport.look"), Args, Result, Why)) AddError(Why);
+			Title = GEditor->GetTransactionName().ToString();
+			AddInfo(FString::Printf(TEXT("试拍当帧 · %s · Active=%d"), *Title, int32(GEditor->IsTransactionActive())));
+			OriginalClip = Clip;
+			MotionDeadline = FPlatformTime::Seconds() + 15.;
+			Trial = 1;
+			return false;
+		}
 		return true;
 	}));
 	return true;

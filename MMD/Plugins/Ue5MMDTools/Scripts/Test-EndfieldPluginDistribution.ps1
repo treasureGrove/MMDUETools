@@ -45,8 +45,9 @@ foreach ($source_path in @($plugin_file, $engine_root)) {
     }
 }
 $version = Get-Content -LiteralPath (Join-Path $engine_root 'Engine/Build/Build.version') -Raw | ConvertFrom-Json
-if ($version.MajorVersion -ne 5 -or $version.MinorVersion -ne 8 -or $version.PatchVersion -ne 3 -or $version.Changelist -ne 58210709) {
-    throw 'Endfield 原生后端当前仅适配 UE 5.8.3 CL58210709。'
+$supported = @('5.8.3-58210709', '5.8.4-58902052')
+if ("$($version.MajorVersion).$($version.MinorVersion).$($version.PatchVersion)-$($version.Changelist)" -notin $supported) {
+    throw "当前版本未登记，支持 $($supported -join '、')。"
 }
 New-Item -ItemType Directory -Path $output_root | Out-Null
 $package_dir = Join-Path $output_root 'Ue5MMDTools'
@@ -63,6 +64,9 @@ try {
         'ThirdParty/Bullet/lib/BulletCollision.lib', 'ThirdParty/Bullet/lib/BulletDynamics.lib',
         'ThirdParty/Bullet/lib/BulletSoftBody.lib', 'ThirdParty/Bullet/lib/LinearMath.lib',
         'Source/Ue5MMDTools/Ue5MMDTools.Build.cs',
+        'Shaders/TMMDShader/TMMDStudioSurface.usf', 'Scripts/mmd_studio.py',
+        'Docs/MMD_STUDIO_WORKBENCH.md', 'Docs/STUDIO_LOOKS.md',
+        'Resources/PreviewMotions/README.md', 'Resources/PreviewMotions/MMDAgent/source_manifest.json',
         'Shaders/Core/TMMDEndfieldNativePayload.ush', 'Shaders/Core/TMMDEndfieldNativeBSDF.ush',
         'Shaders/Core/TMMDInfinityNikkiNative.ush', 'Shaders/Core/TMMDInfinityNikkiResponse.ush',
         'Shaders/Core/TMMDInfinityNikkiGeometry.ush',
@@ -81,6 +85,13 @@ try {
         'Content/Stages/Materials/EndfieldV2/M_MMD_EndfieldV2_Face_Translucent.uasset',
         'Content/Stages/Presets/EndfieldV2/DA_Render_EndfieldV2.uasset'
     )
+    $toon_dir = 'Content/Resources/StudioToon'
+    $toon_files = @('SM_StudioSweep', 'M_StudioPaper', 'M_MMD_Studio_Opaque', 'M_MMD_Studio_Masked', 'M_MMD_Studio_Translucent')
+    foreach ($name in @('Cel','Indigo','Gouache','Peach','Porcelain','InkHair','SilkHair','Cotton','Velvet','Satin','Silver','Champagne','Lacquer','Pearl','Gem','Iris')) {
+        $toon_files += "TP_Studio_$name"
+        foreach ($blend in @('Opaque','Masked','Translucent')) { $toon_files += "MI_Studio_${name}_$blend" }
+    }
+    $required += @($toon_files | ForEach-Object { "$toon_dir/$_.uasset" })
     $file_hashes = [ordered]@{}
     foreach ($relative in $required) {
         $file = Join-Path $package_dir $relative
@@ -93,10 +104,35 @@ try {
         if ($file_hashes[$relative] -ne $source_hash) { throw "皮肤响应发行源码与本次源文件不一致：$relative" }
     }
     $report.skin_response_sources_verified = $true
+    foreach ($name in $toon_files) {
+        $relative = "$toon_dir/$name.uasset"
+        if ($file_hashes[$relative] -ne (Get-FileHash -LiteralPath (Join-Path $plugin_root $relative) -Algorithm SHA256).Hash) {
+            throw "工作台材质或背景与本次源资产不一致：$relative"
+        }
+    }
+    $report.studio_assets_verified = $toon_files.Count
+    # 只放行仓库清单列明的四个展示动作，同时核对原始授权和署名文件。
+    $preview_root = 'Resources/PreviewMotions/MMDAgent'
+    $manifest = Get-Content -LiteralPath (Join-Path $plugin_root "$preview_root/source_manifest.json") -Raw | ConvertFrom-Json
+    if ($manifest.license -ne 'CC-BY-3.0' -or
+        $file_hashes["$preview_root/source_manifest.json"] -ne (Get-FileHash -LiteralPath (Join-Path $plugin_root "$preview_root/source_manifest.json") -Algorithm SHA256).Hash) {
+        throw '展示动作来源清单不一致。'
+    }
+    $allowed = @('mei_wait/mei_wait.vmd','mei_breath/mei_breath.vmd','mei_idle/mei_idle_think.vmd','mei_idle/mei_idle_touch_clothes.vmd')
+    $preview_files = @($allowed)
+    foreach ($dir in @('mei_wait','mei_breath','mei_idle')) { $preview_files += @("$dir/README.txt","$dir/COPYRIGHT.txt") }
+    foreach ($path in $preview_files) {
+        $entry = @($manifest.files | Where-Object { $_.path -ceq $path })
+        $file = Join-Path $package_dir "$preview_root/$path"
+        if ($entry.Count -ne 1 -or $entry[0].modified -ne $false -or
+            (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry[0].sha256) { throw "展示动作或许可不匹配：$path" }
+    }
+    $allowed_paths = @($allowed | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $package_dir "$preview_root/$_")) })
     $sample_files = @(Get-ChildItem -LiteralPath (Join-Path $package_dir 'Resources') -File -Recurse |
-        Where-Object { $_.Extension.ToLowerInvariant() -in @('.pmx','.pmd','.vmd','.vrm') })
+        Where-Object { $_.Extension.ToLowerInvariant() -in @('.pmx','.pmd','.vmd','.vrm') -and $_.FullName -notin $allowed_paths })
     if ($sample_files.Count -ne 0) { throw '发行包包含仅用于本机验证的模型或动作。请检查 FilterPlugin 的 Resources 白名单。' }
     $report.sample_models_and_motions_excluded = $true
+    $report.licensed_preview_motions_verified = $allowed.Count
     $report.payload_files_verified = $true
     if (-not $BuildOnly) {
         $host_dir = Join-Path $output_root 'CleanHost'
@@ -125,7 +161,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "干净项目探针失败，exit=$LASTEXITCODE，见 clean-host.log。" }
         $probe = Get-Content -LiteralPath (Join-Path $probe_dir 'report.json') -Raw | ConvertFrom-Json
         if (-not $probe.backend_success -or -not $probe.adapter_only -or $probe.draw_verified -or -not $probe.published_materials_compile_verified) { throw '干净项目探针没有返回预期的适配器和已发布材质编译验证报告。' }
-        if ([int]$probe.expected_global_shader_protocol -ne 14 -or [int]$probe.global_shader_protocol -ne 14 -or -not $probe.global_shader_protocol_verified) { throw '干净项目没有读到并验证当前协议14；旧编译记录不能证明新皮肤响应已分发。' }
+        if ([int]$probe.expected_global_shader_protocol -ne $report.expected_global_shader_protocol -or [int]$probe.global_shader_protocol -ne $report.expected_global_shader_protocol -or -not $probe.global_shader_protocol_verified) { throw "干净项目未验证协议 $($report.expected_global_shader_protocol)。" }
         $report.clean_host_global_shader_protocol = [int]$probe.global_shader_protocol
         if (@($probe.published_materials).Count -ne 7) { throw '预期校验七个父材质（含脸部三种透明模式和专用描边），报告数量不符。' }
         foreach ($material in $probe.published_materials) {
@@ -136,6 +172,15 @@ try {
             }
         }
         $report.clean_host_adapter_verified = $true
+        # 在同一干净宿主只读加载工作台材质，不能用重新生成掩盖发行包漏项。
+        $studio_log = Join-Path $output_root 'clean-host-studio.log'
+        $studio_arguments = @($arguments | Where-Object { $_ -notmatch '^-(run=|AdapterOnly$|OutDir=|Report=|abslog=)' })
+        $studio_arguments += @('-run=MMDStudioToon', "-abslog=$studio_log")
+        & (Join-Path $engine_root 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe') @studio_arguments *> (Join-Path $output_root 'clean-host-studio.stdout.txt')
+        if ($LASTEXITCODE -ne 0 -or -not (Select-String -LiteralPath $studio_log -SimpleMatch 'Verified 69 assets, 16 presets, 3 masters + paper backdrop. Saved=0' -Quiet)) {
+            throw "干净项目工作台材质检查失败，见 $studio_log"
+        }
+        $report.clean_host_studio_verified = $true
     }
     Save-Report
     Write-Output "发行结构验证通过：$output_root；画质与 Cooked 运行需独立验证。"

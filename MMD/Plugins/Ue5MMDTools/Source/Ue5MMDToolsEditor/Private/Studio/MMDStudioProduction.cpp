@@ -169,7 +169,7 @@ namespace Private
 		UMovieScene& Scene = *Sequence.GetMovieScene();
 		auto* Track = Cast<UMovieSceneCameraCutTrack>(Scene.GetCameraCutTrack());
 		if (Track && !Track->GetAllSections().IsEmpty()) return Fail(Error, TEXT("已有切镜，请在 Sequencer 中调整，工作台会保留已有镜头。"));
-		const FScopedTransaction Transaction(LOCTEXT("BindCamera", "绑定 MMD 关卡相机"));
+		const FScopedTransaction Transaction(LOCTEXT("BindCamera", "绑定 MMD 关卡相机"), !GEditor->IsTransactionActive());
 		Sequence.Modify();
 		Scene.Modify();
 		const FGuid Id = static_cast<UMovieSceneSequence&>(Sequence).CreatePossessable(&Camera);

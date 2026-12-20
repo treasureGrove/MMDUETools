@@ -1,6 +1,7 @@
 #include "Studio/MMDStudioService.h"
 #include "Studio/MMDStudioFileDrop.h"
 #include "Studio/MMDStudioMaterials.h"
+#include "Studio/MMDStudioLooks.h"
 #include "Studio/MMDStudioPhysics.h"
 #include "Studio/MMDStudioProduction.h"
 #include "Camera/CameraActor.h"
@@ -102,13 +103,17 @@ private:
 	{
 		FJsonObject Args, Result;
 		FString Message;
+		const bool bStudio = Action == TEXT("scene.studio");
+		const bool bFrame = Action == TEXT("camera.frame");
+		const bool bRig = Action == TEXT("light.rig");
 		if (!Key.IsEmpty()) Args.SetStringField(Key, Value);
-		if (Action == TEXT("camera.frame"))
+		if (bFrame || bRig) Args.SetBoolField(TEXT("reuse_level"), true);
+		if (bFrame || bStudio)
 		{
 			Args.SetBoolField(TEXT("keep_selection"), true);
 			if (InLevel(Camera)) Args.SetStringField(TEXT("camera"), Camera->GetPathName());
 		}
-		if (Action == TEXT("light.rig") && Lights.Num() == 3)
+		if ((bRig || bStudio) && Lights.Num() == 3)
 		{
 			TArray<TSharedPtr<FJsonValue>> Paths;
 			for (auto Light : Lights) if (InLevel(Light)) Paths.Add(MakeShared<FJsonValueString>(Light->GetPathName()));
@@ -117,7 +122,13 @@ private:
 		}
 		AActor* Subject = HasSubject() ? Selected() : nullptr;
 		if (!Execute(Action, Args, Result, Message)) { SetStatus(Message); return; }
-		if (Action == TEXT("camera.frame"))
+		if (bRig || bStudio)
+		{
+			Lights.Reset();
+			for (const auto& Item : Result.GetArrayField(TEXT("lights")))
+				Lights.Add(FindObject<AActor>(nullptr, *Item->AsObject()->GetStringField(TEXT("actor"))));
+		}
+		if (bFrame || bStudio)
 		{
 			const FString Path = Result.GetStringField(TEXT("actor"));
 			Camera = FindObject<AActor>(nullptr, *Path);
@@ -125,8 +136,14 @@ private:
 			View.SetStringField(TEXT("actor"), Path);
 			FString Note;
 			if (!Execute(TEXT("viewport.look"), View, Feedback, Note)) Message = Note;
+			else if (bStudio)
+			{
+				Message = Result.GetBoolField(TEXT("styled")) ? TEXT("已布置棚拍和赛璐璐材质。") : TEXT("已布置棚拍，保留角色材质。");
+				if (Result.HasField(TEXT("binding"))) Message += TEXT("已绑定当前序列。");
+				Message += TEXT("Ctrl+Z 撤销。");
+			}
 			else Message = TEXT("镜头已对准角色。");
-			if (const auto* Sequence = ULevelSequenceEditorBlueprintLibrary::GetCurrentLevelSequence())
+			if (const auto* Sequence = ULevelSequenceEditorBlueprintLibrary::GetCurrentLevelSequence(); !bStudio && Sequence)
 			{
 				const auto* Track = Sequence->GetMovieScene()->GetCameraCutTrack();
 				if (!Track || Track->GetAllSections().IsEmpty())
@@ -134,12 +151,10 @@ private:
 				else Message += TEXT("保留原有切镜。");
 			}
 		}
-		else if (Action == TEXT("light.rig"))
+		else if (bRig)
 		{
-			Lights.Reset();
-			for (const auto& Item : Result.GetArrayField(TEXT("lights")))
-				Lights.Add(FindObject<AActor>(nullptr, *Item->AsObject()->GetStringField(TEXT("actor"))));
-			Message = TEXT("灯光已更新。在大纲的 MMD 文件夹中可单独调整。");
+			Message = Value == TEXT("studio") ? TEXT("已布置棚拍灯与无缝纸。切换灯组会收起背景。")
+				: TEXT("灯光已更新。在大纲的 MMD 文件夹中可单独调整。");
 		}
 		else if (Action == TEXT("actor.spawn"))
 		{
@@ -182,12 +197,20 @@ private:
 		};
 		const auto Main = SNew(SVerticalBox).Visibility_Lambda([]{return HasSubject() ? EVisibility::Visible : EVisibility::Collapsed;});
 		Box->AddSlot().AutoHeight()[Main];
+		Main->AddSlot().AutoHeight().Padding(0,4,0,3)
+			[SNew(SButton).Tag(TEXT("scene.studio")).HAlign(HAlign_Center).ContentPadding(FMargin(4,8))
+				.ButtonColorAndOpacity(FLinearColor(.08f,2.5f,7.f))
+				.Text(NSLOCTEXT("MMDStudio","StudioShot","一键试拍   ·   全身镜头 + 棚拍灯光"))
+				.ToolTipText(NSLOCTEXT("MMDStudio","StudioShotHint","自动构图并放置三点灯、无缝纸。首次默认赛璐璐、清昼和 Lumen。保留已有角色材质覆盖、工作台调色、光照档位及序列切镜。Ctrl+Z 整体撤销。"))
+				.OnClicked_Lambda([this](){ Run(TEXT("scene.studio"), {}, {}); return FReply::Handled(); })];
 		const auto Cameras = Row(Main, TEXT("镜头"));
 		for (bool bPortrait : {false,true})
 			Button(Cameras,bPortrait ? TEXT("半身") : TEXT("全身"),TEXT("camera.frame"),TEXT("shot"),bPortrait ? TEXT("portrait") : TEXT("full"),TEXT("创建或调整本次工作台相机。序列无切镜时自动绑定。"));
 		const auto LightsRow = Row(Main, TEXT("灯光"));
+		Button(LightsRow,TEXT("棚拍"),TEXT("light.rig"),TEXT("preset"),TEXT("studio"),TEXT("为角色布置三点灯与无缝背景纸。兼容已有灯光，切回柔光或夕阳时收起背景。"));
 		for (bool bWarm : {false,true})
 			Button(LightsRow,bWarm ? TEXT("夕阳") : TEXT("柔光"),TEXT("light.rig"),TEXT("preset"),bWarm ? TEXT("sunset") : TEXT("portrait"),TEXT("创建或更新本次工作台三点灯组，保留关卡原有灯光。"));
+		Box->AddSlot().AutoHeight().Padding(0,10,0,0)[MMDStudioLooks::MakePanel()];
 		const auto Extras = SNew(SVerticalBox);
 		const auto Stages = Row(Extras, TEXT("舞台"));
 		const auto Stage = [&](const TCHAR* Label, const FString& Id){ Button(Stages, Label, TEXT("actor.spawn"), TEXT("asset"), TEXT("/Ue5MMDTools/Stages/Presets/DA_Render_") + Id + TEXT(".DA_Render_") + Id, TEXT("在场景原点添加舞台")); };
