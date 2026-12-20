@@ -8,7 +8,9 @@
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
+#include "Engine/AssetManager.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StreamableManager.h"
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/SkeletalMesh.h"
@@ -32,6 +34,15 @@
 #define LOCTEXT_NAMESPACE "MMDStudioMaterialPortrait"
 namespace MMDStudioMaterials
 {
+// 由 Slate 的实际提示框开关触发，快速划过、拖拽以及离开后都不继续拍摄。
+class SMaterialTip final : public SToolTip
+{
+public:
+	virtual void OnOpening() override { bOpen = true; }
+	virtual void OnClosed() override { bOpen = false; }
+	bool bOpen = false;
+};
+
 // 最终颜色的 Alpha 可能是反向遮罩。直接展示 GPU 颜色，避免回读或导入临时图片。
 class SMaterialPhoto final : public SLeafWidget
 {
@@ -84,6 +95,9 @@ static UTextureRenderTarget2D* Photograph(UPrimitiveComponent* Subject, const FM
 	Capture->SetWorldLocationAndRotation(Camera.Location, Camera.Rotation);
 	Capture->RegisterComponentWithWorld(Subject->GetWorld());
 	Capture->CaptureScene();
+#if WITH_DEV_AUTOMATION_TESTS
+	if (FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPerf"))) UE_LOG(LogTemp, Display, TEXT("[MMDShot] %s"), *Subject->GetClass()->GetName());
+#endif
 	Capture->DestroyComponent();
 	return Target;
 }
@@ -96,8 +110,56 @@ void SMaterialPortrait::Construct(const FArguments&, const FAssetData& Asset, co
 	Reset();
 }
 
+bool SMaterialPortrait::IsPending(bool bHasSlot) const
+{
+	if (!bPending || FPlatformTime::Seconds() < NextCheck) return false;
+	return !Swatch.IsValid() || (bHasSlot && Tip && Tip->bOpen);
+}
+
+void SMaterialPortrait::ReuseSphere(UTextureRenderTarget2D* Image)
+{
+	if (Image && !bFacial) ShowSwatch(Image, true);
+}
+
+bool SMaterialPortrait::PrepareMaterial(TSharedPtr<FStreamableHandle>& PendingLoad)
+{
+	if (MaterialLoad)
+	{
+		if (!MaterialLoad->HasLoadCompleted() && !MaterialLoad->WasCanceled()) return false;
+		if (Material.IsAssetLoaded()) return true;
+	}
+	else
+	{
+		if (Material.IsAssetLoaded()) return true;
+		// 全面板仅发起一个未完成的预览加载。切换分类或关闭页面无需回调控件。
+		if (PendingLoad && !PendingLoad->HasLoadCompleted() && !PendingLoad->WasCanceled()) return false;
+		PendingLoad = MaterialLoad = UAssetManager::GetStreamableManager().RequestAsyncLoad(Material.GetSoftObjectPath());
+		if (MaterialLoad) return false;
+	}
+	UseAssetThumbnail(TEXT("无法加载预览材质。"));
+	return false;
+}
+
+void SMaterialPortrait::SelectPart(int32 Slot)
+{
+	if (!Swatch.IsValid()) return;
+	CompileStarted = NextCheck = 0;
+	const bool bUseFace = FaceComparison.IsValid() && (Slot == FaceSlot || Slot == INDEX_NONE);
+	if (bUseFace)
+	{
+		if (Tip->GetContentWidget() != FaceComparison.ToSharedRef()) Tip->SetContentWidget(FaceComparison.ToSharedRef());
+	}
+	else if (bComparison || !bPending) ShowSwatch(Swatch.Get(), bSphere);
+	bComparison = bUseFace;
+	bPending = !bComparison;
+}
+
 void SMaterialPortrait::Reset(bool bRefreshSphere)
 {
+	if (bRefreshSphere) MaterialLoad.Reset();
+	FaceComparison.Reset();
+	FaceSlot = INDEX_NONE;
+	Tip.Reset();
 	bPending = true;
 	bComparison = bTryingFace = bFaceFailed = false;
 	CompileStarted = NextCheck = 0;
@@ -115,6 +177,7 @@ void SMaterialPortrait::Reset(bool bRefreshSphere)
 
 void SMaterialPortrait::UseAssetThumbnail(const FString& Reason)
 {
+	MaterialLoad.Reset();
 	if (bTryingFace)
 	{
 		bTryingFace = false;
@@ -123,9 +186,11 @@ void SMaterialPortrait::UseAssetThumbnail(const FString& Reason)
 		return;
 	}
 	bPending = false;
-	if (Swatch.IsValid())
+	const FText Message = FText::FromString(Reason + TEXT("\n") + Material.GetSoftObjectPath().ToString());
+	if (Swatch.IsValid() && Tip)
 	{
-		SetToolTipText(FText::FromString(Reason + TEXT("\n") + Material.GetSoftObjectPath().ToString()));
+		// 保留正在显示的提示框，切回脸部时仍可恢复缓存的对照。
+		Tip->SetContentWidget(SNew(STextBlock).Text(Message).WrapTextAt(456.f));
 		return;
 	}
 	const auto Thumb = MakeShared<FAssetThumbnail>(Material, 88u, 88u, UThumbnailManager::Get().GetSharedThumbnailPool());
@@ -133,7 +198,7 @@ void SMaterialPortrait::UseAssetThumbnail(const FString& Reason)
 	Config.ThumbnailLabel = EThumbnailLabel::NoLabel;
 	Config.bAllowHintText = false;
 	ChildSlot[Thumb->MakeThumbnailWidget(Config)];
-	SetToolTipText(FText::FromString(Reason + TEXT("\n") + Material.GetSoftObjectPath().ToString()));
+	SetToolTipText(Message);
 }
 
 bool SMaterialPortrait::WaitForShaders(UMaterialInterface* Parent, UWorld* World)
@@ -196,10 +261,11 @@ static UMaterialInterface* SphereMaterial(UMaterialInterface* Parent, UStaticMes
 
 void SMaterialPortrait::ShowSwatch(UTextureRenderTarget2D* Target, bool bAsSphere)
 {
+	MaterialLoad.Reset();
 	if (Target != Swatch.Get()) Swatch.Reset(Target);
 	bSphere = bAsSphere;
 	ChildSlot[SNew(SMaterialPhoto, Target)];
-	SetToolTip(SNew(SToolTip)[SNew(SVerticalBox)
+	SetToolTip(SAssignNew(Tip, SMaterialTip)[SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(0,0,0,6)[SNew(STextBlock).Text(Label).WrapTextAt(224.f)]
 		+ SVerticalBox::Slot().AutoHeight()[SNew(SBox).WidthOverride(224).HeightOverride(224)[SNew(SMaterialPhoto, Target)]]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0,6,0,0)[SNew(STextBlock).Text(FText::FromName(Material.PackageName)).WrapTextAt(224.f).ColorAndOpacity(FSlateColor::UseSubduedForeground())]]);
@@ -207,7 +273,7 @@ void SMaterialPortrait::ShowSwatch(UTextureRenderTarget2D* Target, bool bAsSpher
 
 void SMaterialPortrait::ShowSphere(UWorld* World)
 {
-	auto* Parent = Cast<UMaterialInterface>(Material.GetAsset());
+	auto* Parent = Cast<UMaterialInterface>(Material.FastGetAsset());
 	if (!World || !Parent || !Parent->GetMaterial() || Parent->GetMaterial()->MaterialDomain != MD_Surface)
 	{
 		UseAssetThumbnail(TEXT("当前资产无法在球体上预览。"));
@@ -245,7 +311,7 @@ void SMaterialPortrait::Render(UWorld* SwatchWorld, USkeletalMeshComponent* Sour
 		if (bSphere)
 		{
 			CompileStarted = NextCheck = 0;
-			bPending = Selected != INDEX_NONE;
+			bPending = true;
 		}
 		return;
 	}
@@ -292,7 +358,7 @@ void SMaterialPortrait::Render(UWorld* SwatchWorld, USkeletalMeshComponent* Sour
 	}
 	else
 	{
-		auto* Parent = Cast<UMaterialInterface>(Material.GetAsset());
+		auto* Parent = Cast<UMaterialInterface>(Material.FastGetAsset());
 		const auto* Base = Parent ? Parent->GetMaterial() : nullptr;
 		if (!Base || Base->MaterialDomain != MD_Surface || !Base->GetUsageByFlag(MATUSAGE_SkeletalMesh))
 		{
@@ -310,7 +376,13 @@ void SMaterialPortrait::Render(UWorld* SwatchWorld, USkeletalMeshComponent* Sour
 	Copy->SetCastShadow(false);
 	Copy->SetSkinnedAssetAndUpdate(Mesh);
 	Copy->SetWorldTransform(Portrait.Transform);
-	for (int32 Index = 0; Index < Source->GetNumMaterials(); ++Index) Copy->SetMaterial(Index, Source->GetMaterial(Index));
+	// 同一网格已提供默认材质，只复制实际覆盖，避免每个槽都触发 UE 的渲染状态更新。
+	for (int32 Index = 0; Index < Source->GetNumMaterials(); ++Index)
+	{
+		UMaterialInterface* Bound = Source->GetMaterial(Index);
+		if (Bound != Copy->GetMaterial(Index)) Copy->SetMaterial(Index, Bound);
+	}
+
 	const auto& Outlines = Source->GetComponentMaterialSlotsOverlayMaterial();
 	for (int32 I = 0; I < Outlines.Num(); ++I)
 		if (Outlines[I]) Copy->SetOverlayMaterial(Outlines[I], true, I);
@@ -342,14 +414,13 @@ void SMaterialPortrait::Render(UWorld* SwatchWorld, USkeletalMeshComponent* Sour
 		Portrait.Original.Reset(Result);
 		return;
 	}
+	MaterialLoad.Reset();
 	if (bTryingFace)
 	{
 		ShowSwatch(Result, false);
 		bTryingFace = false;
-		if (Selected != INDEX_NONE && Selected != Slot) return;
+		FaceSlot = Slot;
 	}
-	bPending = false;
-	bComparison = true;
 	const auto Photo = [](UTextureRenderTarget2D* Target, FText Title)
 	{
 		return SNew(SVerticalBox)
@@ -357,14 +428,21 @@ void SMaterialPortrait::Render(UWorld* SwatchWorld, USkeletalMeshComponent* Sour
 			+ SVerticalBox::Slot().AutoHeight()[SNew(SBox).WidthOverride(224).HeightOverride(224)[SNew(SMaterialPhoto, Target)]];
 	};
 	const FName Part = Source->GetSkeletalMeshAsset()->GetMaterials()[Slot].MaterialSlotName;
-	SetToolTip(SNew(SToolTip)
-		[SNew(SVerticalBox)
+	const auto Comparison = SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().AutoWidth().Padding(0,0,8,0)[Photo(Portrait.Original.Get(), FText::Format(LOCTEXT("Original", "当前 · {0}"), FText::FromName(Part)))]
 				+ SHorizontalBox::Slot().AutoWidth()[Photo(Result, Label)]]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0,6,0,0)
-			[SNew(STextBlock).Text(FText::FromName(Material.PackageName)).WrapTextAt(456.f).ColorAndOpacity(FSlateColor::UseSubduedForeground())]]);
+			[SNew(STextBlock).Text(FText::FromName(Material.PackageName)).WrapTextAt(456.f).ColorAndOpacity(FSlateColor::UseSubduedForeground())];
+	if (Slot == FaceSlot)
+	{
+		FaceComparison = Comparison;
+		if (Selected != INDEX_NONE && Selected != Slot) return;
+	}
+	bPending = false;
+	bComparison = true;
+	Tip->SetContentWidget(Comparison);
 }
 }
 #undef LOCTEXT_NAMESPACE

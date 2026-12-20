@@ -36,19 +36,25 @@ void Draw(FPrimitiveDrawInterface* PDI)
 	if (!PDI || !T.Resolve() || !T.Profile || !(T.Profile->bShowBodies || T.Profile->bShowJoints)) return;
 	const FTransform World = T.Mesh->GetComponentTransform();
 	const auto& Skeleton = T.Mesh->GetSkeletalMeshAsset()->GetRefSkeleton();
-	TArray<FTransform> Ref = Skeleton.GetRefBonePose();
-	for (int32 I=1; I<Ref.Num(); ++I)
-		if (const int32 Parent = Skeleton.GetParentIndex(I); Ref.IsValidIndex(Parent)) Ref[I] *= Ref[Parent];
+	TArray<FTransform> Ref;
+	Skeleton.GetBoneAbsoluteTransforms(Ref);
 	const auto& Pose = DisplayMesh(T.Mesh)->GetComponentSpaceTransforms();
-	TArray<FTransform> Bodies;
+	const bool bDrawJoints = T.Profile->bShowJoints && !T.Data->Joints.IsEmpty();
+	TArray<FTransform> Bodies, ModelShapes;
+	if (bDrawJoints)
+	{
+		Bodies.Reserve(T.Data->Rigids.Num());
+		ModelShapes.Reserve(T.Data->Rigids.Num());
+	}
 	for (int32 I=0; I<T.Data->Rigids.Num(); ++I)
 	{
 		const auto& B = T.Body(I);
 		const int32 Bone = B.RelatedBoneIndex+1;
 		FTransform Shape = FMMDPhysicsSimulator::ModelTransform(B.ShapePosition,B.ShapeRotation);
+		if (bDrawJoints) ModelShapes.Add(Shape);
 		if (Bone > 0 && Ref.IsValidIndex(Bone) && Pose.IsValidIndex(Bone)) Shape = Shape.GetRelativeTransform(Ref[Bone]) * Pose[Bone];
 		Shape *= World;
-		Bodies.Add(Shape);
+		if (bDrawJoints) Bodies.Add(Shape);
 		if (!T.Profile->bShowBodies) continue;
 		const bool bFocus = I == T.Profile->SelectedBody;
 		const auto Color = bFocus ? FLinearColor::Yellow : B.PhysicsMode==0 ? FLinearColor::Green : FLinearColor::White;
@@ -56,7 +62,7 @@ void Draw(FPrimitiveDrawInterface* PDI)
 		if (PDI->IsHitTesting()) PDI->SetHitProxy(new HMMDStudioPhysicsHandle(I,false));
 		if (B.ShapeType==1)
 		{
-			const FVector Extent = FVector(B.ShapeSize.X,B.ShapeSize.Z,B.ShapeSize.Y)*4.;
+			const FVector Extent = FVector(B.ShapeSize.X,B.ShapeSize.Z,B.ShapeSize.Y)*8.;
 			DrawWireBox(PDI,Shape.ToMatrixNoScale(),FBox(-Extent,Extent),Color,SDPG_Foreground,Width);
 		}
 		else if (B.ShapeType==2)
@@ -64,13 +70,12 @@ void Draw(FPrimitiveDrawInterface* PDI)
 		else DrawWireSphere(PDI,Shape.GetLocation(),Color,B.ShapeSize.X*8.,12,SDPG_Foreground,Width);
 		if (PDI->IsHitTesting()) PDI->SetHitProxy(nullptr);
 	}
-	if (!T.Profile->bShowJoints) return;
+	if (!bDrawJoints) return;
 	for (int32 I=0; I<T.Data->Joints.Num(); ++I)
 	{
 		const auto& J = T.Joint(I);
 		if (!Bodies.IsValidIndex(J.RigidBodyIndexA) || !Bodies.IsValidIndex(J.RigidBodyIndexB)) continue;
-		const auto& A = T.Body(J.RigidBodyIndexA);
-		const auto Joint = FMMDPhysicsSimulator::ModelTransform(J.Position,J.Rotation).GetRelativeTransform(FMMDPhysicsSimulator::ModelTransform(A.ShapePosition,A.ShapeRotation)) * Bodies[J.RigidBodyIndexA];
+		const auto Joint = FMMDPhysicsSimulator::ModelTransform(J.Position,J.Rotation).GetRelativeTransform(ModelShapes[J.RigidBodyIndexA]) * Bodies[J.RigidBodyIndexA];
 		const bool bFocus = I == T.Profile->SelectedJoint;
 		const auto Color = bFocus ? FLinearColor::Yellow : FLinearColor(0.1f,0.7f,1.f);
 		if (PDI->IsHitTesting()) PDI->SetHitProxy(new HMMDStudioPhysicsHandle(I,true));

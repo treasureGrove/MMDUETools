@@ -9,6 +9,7 @@
 #include "AGN_MMDSkeletalControl.generated.h"
 
 class FMMDPhysicsSimulator;
+class UMMDPhysicsProfile;
 
 USTRUCT(BlueprintType)
 struct UE5MMDTOOLS_API FMMDPhysicsRigidBodyData
@@ -92,13 +93,12 @@ public:
     virtual bool HasPreUpdate() const override { return true; }
     virtual void PreUpdate(const UAnimInstance* Instance) override;
     bool ShouldEvaluateProfile() const { return bProfileActive; }
-    bool IsAlwaysProfile() const { return bProfileAlways; }
+    void PrimeMotionPose(FComponentSpacePoseContext& StartPose);
+    void PreparePhysics(USkeletalMeshComponent* Component, const UMMDPhysicsProfile* Profile,
+        const TArray<FMMDPhysicsRigidBodyData>& Bodies, const TArray<FMMDPhysicsJointData>& Joints,
+		bool bActive, bool bHoldPose, bool bHasMotion = false);
 private:
 	FGuid AppliedProfileRevision;
-	bool bProfileActive = true;
-	bool bProfileAlways = false;
+	bool bProfileActive = false;
 	TSharedPtr<FMMDPhysicsSimulator, ESPMode::ThreadSafe> SimulatorPtr;
-    bool bSimulatorInitialized = false;
-    static void BuildBoneWorldArray(FComponentSpacePoseContext& Output, TArray<FTransform>& OutWorld);
-
 };

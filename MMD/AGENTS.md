@@ -8,6 +8,11 @@
 
 2026-12-19 UTC [一键试拍、材质和画面设置](Plugins/Ue5MMDTools/Docs/STUDIO_LOOKS.md) 支持一次拖入一个 PMX 和一个 VMD。工作台的 16 个新材质使用原生 Substrate Toon，整角与逐槽 PMX 描边状态由 `UMMDStudioStyleState` 持有。调色和 Lumen 档位分体积控制。经典导入与旧舞台仍可使用兼容路径。原生后端登记 5.8.4 / CL58902052，仍校验引擎源码与 shader 签名，协议保持 15。
 
+2026-12-15 [关卡视口与测速](Plugins/Ue5MMDTools/Docs/MMD_STUDIO_WORKBENCH.md#关卡视口与测速) 沿用当前 UE 画质。仅测速期间创建只读视图扩展。工作台不按显存修改内部渲染比例、光追、后期或经典阴影过滤。区分视口尺寸、UE 内部比例、GPU 计时和编辑器帧间隔。
+
+MMD 物理在游戏线程按有效配置创建 Bullet 世界，动画节点与单动画播放器共用初始化，组件空间烘焙与实时播放共用刚体同步逻辑。保留 PMX 刚体顺序、模式 2 平移锁定和原模拟步长。修改时对照[真实角色测试](Plugins/Ue5MMDTools/Docs/Screenshots/2026-12-15-studio-physics/README.md)的骨骼校验和、建世界与推进次数。
+
+
 # AI Model Routing
 
 This repository uses the following routing rules for any future AI/LLM task selection.

@@ -185,7 +185,8 @@ void UMMDAnimeLightDataSubsystem::AutoSetupLightDataRT()
 		GMMDAnimeLightDataRT_AssetPath);
 }
 
-void UMMDAnimeLightDataSubsystem::CollectLightsForFrame(UWorld* InWorld, const FVector* InCameraPosition)
+void UMMDAnimeLightDataSubsystem::CollectLightsForFrame(UWorld* InWorld, const FVector* InCameraPosition,
+	TOptional<bool> NeedsLegacy)
 {
 	if (!bAutoSetupDone)
 	{
@@ -199,7 +200,7 @@ void UMMDAnimeLightDataSubsystem::CollectLightsForFrame(UWorld* InWorld, const F
 		return;
 	}
 
-	if (InWorld && !ShouldCollectLightsForWorld(InWorld))
+	if (InWorld && !(NeedsLegacy.IsSet() ? NeedsLegacy.GetValue() : ShouldCollectLightsForWorld(InWorld)))
 	{
 		bLastFrameSkippedForNativeOnly = true;
 		ENQUEUE_RENDER_COMMAND(MMDAnimeSkipLightData)(

@@ -248,8 +248,12 @@ bool FMMDStudioLookTest::RunTest(const FString&)
 	Args = FJsonObject();
 	if (!Check(TEXT("look.status"))) return false;
 	TestTrue(TEXT("重开保留调色与 Lumen"), Result.GetStringField(TEXT("preset")) == TEXT("neon") && Result.GetStringField(TEXT("quality")) == TEXT("lumen"));
-	TActorIterator<AMMDActor> ReloadedActor(Reloaded);
-	if (!TestTrue(TEXT("角色已读回"), bool(ReloadedActor))) return false;
+	AMMDActor* ReloadedActor = nullptr;
+	{
+		// 先销毁迭代器，再切换测试关卡，避免其析构访问已清理的世界。
+		for (TActorIterator<AMMDActor> It(Reloaded); It; ++It) { ReloadedActor = *It; break; }
+	}
+	if (!TestNotNull(TEXT("角色已读回"), ReloadedActor)) return false;
 	auto* ReloadedComponent = ReloadedActor->GetMeshComponent();
 	auto* State = ReloadedComponent->GetAssetUserData<UMMDStudioStyleState>();
 	if (!TestTrue(TEXT("重开保留角色风格"), State && State->Preset == TEXT("nocturne") && State->Applied.Num() == Before.Num())) return false;

@@ -16,9 +16,9 @@ class USkeletalMeshComponent;
  *     其他 section 用 Masked Mask=0（全部裁剪）。
  *   - 复用 UE 原生选区描边（EMeshPass::EditorSelection + EditorPrimitivesStencil +
  *     PostProcessSelectionOutline.usf）：
- *       overlay proxy  → SetSelection_GameThread(false, true) → IsIndividuallySelected → 描边
+ *       overlay 跟随角色的 Leader Pose，SelectionOverrideDelegate 使其独立描边。
  *       源 mesh proxy  → SetSelection_GameThread(false, false) → 抑制源 mesh 自身描边
- *     每 Tick 重刷（引擎的 selection reconciler 可能每帧复位）。
+ *     多视口共享每帧一次的源网格选区更新。
  *   - 进入拾取模式时把 GEngine->SelectionOutlineColor 临时改为亮品红，
  *     退出时恢复（每帧 FSceneView 重建读 GEngine，下一帧立即生效）。
  *   - 点击时对全部 section 做 CPU 蒙皮射线测试，收集命中集（按距离排序），
@@ -60,21 +60,21 @@ private:
 	void ApplyHighlight(USkeletalMeshComponent* SkelMesh, int32 MaterialSlot);
 	void ClearOverlay();
 
-	/** 每帧把 overlay 设为"individually selected"，源 mesh 设为未选中，触发原生蓝色描边 */
-	void RefreshSelection();
+	bool HasOverlayFor(const USkeletalMeshComponent* Component) const;
+	void SuppressSourceOutline();
 
 	/** overlay 副本：仅选中 section 渲染并由 EditorSelection pass 画原生描边 */
 	TObjectPtr<UPoseableMeshComponent> OverlayMesh;
 	TObjectPtr<USkeletalMeshComponent> SourceMesh;
 	int32 PickedMaterialSlot = -1;
 	bool bStudioPick = false;
+	uint64 LastSelectionFrame = MAX_uint64;
 
 	/** 进入拾取模式时备份原 SelectionOutlineColor，退出时恢复 */
 	bool bColorOverridden = false;
 	FLinearColor SavedOutlineColor;
 
-	// 重叠切换状态：连续点击"当前最前面材质"相同 → 推进循环
-	int32 LastPrimarySlot = -1;
-	TArray<int32> LastHitSlots;
-	int32 CycleIndex = 0;
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FMMDStudioPickerTest;
+#endif
 };

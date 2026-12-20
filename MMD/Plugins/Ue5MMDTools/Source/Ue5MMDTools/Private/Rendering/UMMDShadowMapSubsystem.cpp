@@ -27,6 +27,8 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Editor.h"
 #include "LevelEditorViewport.h"
+#include "Materials/Material.h"
+#include "HAL/IConsoleManager.h"
 #endif
 
 namespace
@@ -39,6 +41,48 @@ namespace
 	// 相当于给任意 mesh 一个"类似 AMMDActor"的属性，见 CollectHiddenMMDPrimitives。
 	const FName GMMDShadowExcludeTag(TEXT("MMDShadowExclude"));
 	const FName GMMDShadowIncludeTag(TEXT("MMDShadowInclude"));
+
+#if WITH_EDITOR
+	TAutoConsoleVariable<int32> CVarMMDTrimEditorCascades(
+		TEXT("r.MMD.Shadow.TrimEditorCascades"), 1,
+		TEXT("编辑器经典角色近景跳过未使用的远级联，0 保留全部四级。"));
+
+	// 只对已知使用标准级联选择的接收者裁剪。混用其他兼容材质时保留完整图集。
+	bool AccumulateClassicReceivers(UPrimitiveComponent* Primitive, const UTexture* ShadowAtlas,
+		TArray<UMaterialInterface*>& Materials, TSet<const UTexture*>& Textures, FBox& Receivers)
+	{
+		if (!Primitive->IsRegistered() || !Primitive->IsVisible()) return true;
+		Materials.Reset();
+		Primitive->GetUsedMaterials(Materials);
+		bool bReceives = false;
+		for (UMaterialInterface* Material : Materials)
+		{
+			if (!IsValid(Material)) continue;
+			const UMaterial* Base = Material->GetMaterial();
+			if (!IsValid(Base)) return false;
+			static const FName Opaque(TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMDStandard_Opaque"));
+			static const FName Translucent(TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMDStandard_Translucent"));
+			static const FName Outline(TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMD_Outline"));
+			const FName Package = Base->GetOutermost()->GetFName();
+			if (Package == Opaque || Package == Translucent)
+			{
+				bReceives = true;
+				continue;
+			}
+			if (Package != Outline && MMDEndfieldNativeProfile::IsLegacyMMDMaterial(Material)) return false;
+			// 自定义材质也可能直接引用图集，不依赖插件的参数名。
+			Textures.Reset();
+			Material->GetReferencedTexturesAndOverrides(Textures);
+			if (Textures.Contains(ShadowAtlas)) return false;
+		}
+		if (bReceives)
+		{
+			if (Primitive->Bounds.ContainsNaN() || Primitive->Bounds.SphereRadius <= 0.) return false;
+			Receivers += Primitive->Bounds.GetBox();
+		}
+		return true;
+	}
+#endif
 }
 
 UMMDShadowMapSubsystem* UMMDShadowMapSubsystem::Get()
@@ -96,7 +140,7 @@ void UMMDShadowMapSubsystem::CleanupStaleCaptureActors(UWorld* World)
 	}
 }
 
-void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView)
+void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily, const FSceneView* InView, TOptional<bool> NeedsLegacy)
 {
 	UMMDAnimeLightDataSubsystem* LightSubsystem = UMMDAnimeLightDataSubsystem::Get();
 	if (!LightSubsystem)
@@ -133,7 +177,7 @@ void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily
 		return;
 	}
 
-	if (!ShouldUpdateShadowForWorld(World))
+	if (!(NeedsLegacy.IsSet() ? NeedsLegacy.GetValue() : ShouldUpdateShadowForWorld(World)))
 	{
 		LastFrameActiveCascadePasses = 0;
 		bLastFrameSkippedForNativeOnly = true;
@@ -190,7 +234,8 @@ void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily
 		: 0.0f;
 	const float MaxShadowDistance = FMath::Max(ShadowDistance, NearClip + 100.0f);
 
-	CollectHiddenMMDPrimitives(World, CachedHiddenPrimitives);
+	FBox Receivers(ForceInit);
+	CollectHiddenMMDPrimitives(World, CachedHiddenPrimitives, Receivers);
 
 	static constexpr int32 CascadeCount = 4;
 	struct FCascadeData
@@ -282,9 +327,37 @@ void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily
 		SplitNear = SplitFar;
 	}
 
+	int32 RequiredCount = CascadeCount;
+#if WITH_EDITOR
+	// 仅当整个接收包围盒在淡入区之前，且在当前级内采样一定有效，才可省去后续级联。
+	// 每帧重算，除法线偏移及 PCF 边缘外另留 10 cm 余量。仍绘制该级全部投影物。
+	if (Receivers.IsValid && bPerspective && !InView->bIsSceneCapture && !InView->bIsGameView
+		&& !InView->bIsReflectionCapture && !InView->bIsPlanarReflection && !InViewFamily->EngineShowFlags.StereoRendering)
+	{
+		const FVector Center = Receivers.GetCenter();
+		const FVector Extent = Receivers.GetExtent();
+		const double MaxDepth = FVector::DotProduct(Center - CamPos, CamForward) + FVector::DotProduct(Extent, CamForward.GetAbs());
+		for (int32 Index = 0; Index < CascadeCount - 1; ++Index)
+		{
+			const FCascadeData& Cascade = Cascades[Index];
+			const float FadeStart = FMath::Lerp(Index == 0 ? 0.f : Cascades[Index - 1].SplitFar, Cascade.SplitFar, .9f);
+			if (MaxDepth + 10. >= FadeStart) continue;
+			const FVector Offset = Center - Cascade.Origin;
+			const double Margin = 10. + (3.f + NormalBiasInTexels) * Cascade.WorldUnitsPerTexel;
+			const double HalfWidth = .5 * Cascade.Width - Margin;
+			if (FMath::Abs(Offset | R) + (Extent | R.GetAbs()) < HalfWidth
+				&& FMath::Abs(Offset | U) + (Extent | U.GetAbs()) < HalfWidth
+				&& FMath::Abs((Offset | F) - .5 * Cascade.DepthRange) + (Extent | F.GetAbs()) < .5 * Cascade.DepthRange - Margin)
+			{
+				RequiredCount = Index + 1;
+				break;
+			}
+		}
+	}
+#endif
 	bool bCascadeValid[CascadeCount] = { false, false, false, false };
 	int32 AddedPassCount = 0;
-	for (int32 CascadeIndex = 0; CascadeIndex < CascadeCount; ++CascadeIndex)
+	for (int32 CascadeIndex = 0; CascadeIndex < RequiredCount; ++CascadeIndex)
 	{
 		const FCascadeData& Cascade = Cascades[CascadeIndex];
 		FSceneInterface::FCustomRenderPassRendererInput PassInput;
@@ -300,7 +373,7 @@ void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily
 			FIntPoint(ShadowMapResolution, ShadowMapResolution),
 			ShadowMapRT,
 			AtlasOffset,
-			CascadeIndex == CascadeCount - 1);
+			CascadeIndex == RequiredCount - 1);
 		if (CachedHiddenPrimitives.Num() > 0)
 		{
 			PassInput.HiddenPrimitives = CachedHiddenPrimitives;
@@ -345,7 +418,7 @@ void UMMDShadowMapSubsystem::UpdateShadowForFrame(FSceneViewFamily* InViewFamily
 	}
 	Data[16] = FVector4f(CamPos.X, CamPos.Y, CamPos.Z, 0.0f);
 	Data[17] = FVector4f(CamForward.X, CamForward.Y, CamForward.Z,
-		AddedPassCount == CascadeCount ? 1.0f : 0.0f);
+		AddedPassCount == RequiredCount ? 1.0f : 0.0f);
 
 	LightSubsystem->SetShadowCameraData(Data);
 }
@@ -469,9 +542,15 @@ void UMMDShadowMapSubsystem::SetShadowMapExcludedActors(const TArray<AActor*>& A
 	}
 }
 
-void UMMDShadowMapSubsystem::CollectHiddenMMDPrimitives(UWorld* World, TSet<FPrimitiveComponentId>& OutHidden)
+void UMMDShadowMapSubsystem::CollectHiddenMMDPrimitives(UWorld* World, TSet<FPrimitiveComponentId>& OutHidden, FBox& OutReceivers)
 {
 	OutHidden.Reset();
+#if WITH_EDITOR
+	bool bTrim = World->WorldType == EWorldType::Editor && CVarMMDTrimEditorCascades.GetValueOnGameThread() != 0;
+	TArray<UMaterialInterface*> Materials;
+	TSet<const UTexture*> Textures;
+	int32 Remaining = 256;
+#endif
 
 	// 单趟遍历所有 actor，命中任一条即从阴影 capture 剔除：
 	//   1) 未启用 MMDShadowInclude 的 MMD 组件（bHideMMDActors）
@@ -481,11 +560,7 @@ void UMMDShadowMapSubsystem::CollectHiddenMMDPrimitives(UWorld* World, TSet<FPri
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
 		AActor* Actor = *It;
-		if (!Actor || Actor->IsHidden())
-		{
-			continue;
-		}
-
+		if (!Actor) continue;
 		const bool bExcludeActor = Actor->Tags.Contains(GMMDShadowExcludeTag)
 			|| ExcludedActors.Contains(TWeakObjectPtr<AActor>(Actor));
 		const bool bHideActorByDefault = bHideMMDActors && Actor->IsA<AMMDActor>();
@@ -493,6 +568,15 @@ void UMMDShadowMapSubsystem::CollectHiddenMMDPrimitives(UWorld* World, TSet<FPri
 		TInlineComponentArray<UPrimitiveComponent*> Comps(Actor);
 		for (UPrimitiveComponent* Comp : Comps)
 		{
+#if WITH_EDITOR
+			// 接收阴影和投射阴影分开判断，隐藏于游戏的组件在编辑器仍可能可见。
+			if (bTrim && (--Remaining < 0 || !AccumulateClassicReceivers(Comp, ShadowMapRT, Materials, Textures, OutReceivers)))
+			{
+				bTrim = false;
+				OutReceivers.Init();
+			}
+#endif
+			if (Actor->IsHidden()) continue;
 			// 预设只为自己的组件启用自投影；显式排除仍覆盖此选择。
 			const bool bExcludeComp = bExcludeActor || Comp->ComponentTags.Contains(GMMDShadowExcludeTag)
 				|| (bHideActorByDefault && !Comp->ComponentTags.Contains(GMMDShadowIncludeTag));

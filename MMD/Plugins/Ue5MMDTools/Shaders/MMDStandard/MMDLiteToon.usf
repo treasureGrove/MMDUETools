@@ -29,7 +29,8 @@ struct TMMDLiteToon
         float3 main_light_direction;
         float3 main_light_color;
         int main_light_index;
-        light_tool.GetMainLight(light_data_tex, light_data_texSampler, world_pos,
+        const int light_span = light_tool.ReadLightSpan(light_data_tex);
+        light_tool.GetMainLight(light_data_tex, light_span, world_pos,
                                 main_light_direction, main_light_color, main_light_index);
 
         // 两段 toon ramp：亮度（不含光强）做阈值，光强不改变阴影位置。
@@ -44,9 +45,11 @@ struct TMMDLiteToon
         float3 toon_color = lerp(shadow_color, base_color, ramp_value);
 
         // 场景阴影。
-        float scene_shadow = light_tool.SampleMMDShadow(light_data_tex, light_data_texSampler,
-                                                        mmd_shadow_map, mmd_shadow_mapSampler,
-                                                        Parameters, 0.0);
+        float scene_shadow = 1.0;
+        [branch] if (shadow_strength > 0.0)
+            scene_shadow = light_tool.SampleMMDShadow(light_data_tex, light_data_texSampler,
+                                                      mmd_shadow_map, mmd_shadow_mapSampler,
+                                                      Parameters, 0.0);
         float shadow_factor = lerp(1.0, scene_shadow, saturate(shadow_strength));
 
         // 天空环境（乘 base 保色相）。

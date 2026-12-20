@@ -1234,7 +1234,7 @@ UAnimSequence* MMDStudioPhysics::Bake(USkeletalMeshComponent* Component, UAnimSe
 	TArray<TArray<FTransform>> Local;
 	if (!BuildLocalTransformsFromAnimSequence(Source, Bones, Rate, Frames + 1, Local, Error)) return nullptr;
 	FMMDPhysicsSimulator Simulator;
-	if (!Simulator.InitializeFromPMX(Bodies, Joints, Component))
+	if (!Simulator.InitializeFromPMX(Bodies, Joints, Component, EMMDPhysicsStart::Motion))
 	{
 		Error = TEXT("刚体初始化失败。");
 		return nullptr;
@@ -1250,7 +1250,7 @@ UAnimSequence* MMDStudioPhysics::Bake(USkeletalMeshComponent* Component, UAnimSe
 		if (Task.ShouldCancel()) { Error = TEXT("已取消物理烘焙。"); return nullptr; }
 		Task.EnterProgressFrame();
 		BuildComponentTransformsForFrame(Bones, Local, FMath::Max(Frame, 0), Pose);
-		Simulator.TickMMDPhysicsOnComponentTransforms(Pose, ToWorld, 1.f / Rate);
+		Simulator.TickMMDPhysicsOnComponentTransforms(Pose, ToWorld, Frame == -Warmup ? 0.f : 1.f / Rate);
 		if (Frame >= 0) WriteComponentTransformsToLocalFrame(Bones, Pose, Frame, Local);
 	}
 	return CreatePhysicsBakedAnimSequence(Source, Mesh, Bones, Local, Rate, Frames, Error);
@@ -3329,7 +3329,7 @@ FReply MMDImportSetting::BakePhysicsAnimation()
 	}
 
 	FMMDPhysicsSimulator Simulator;
-	if (!Simulator.InitializeFromPMX(Rigids, Joints, SkelComp))
+	if (!Simulator.InitializeFromPMX(Rigids, Joints, SkelComp, EMMDPhysicsStart::Motion))
 	{
 		ShowImportProgress(TEXT("Failed to initialize MMD physics simulator."), EMMDMessageType::Error);
 		return FReply::Handled();
@@ -3396,7 +3396,7 @@ FReply MMDImportSetting::BakePhysicsAnimation()
 		}
 		SlowTask.EnterProgressFrame(1.0f);
 		BuildComponentTransformsForFrame(RefSkeleton, LocalTransforms, FrameIndex, ComponentTransforms);
-		Simulator.TickMMDPhysicsOnComponentTransforms(ComponentTransforms, ComponentToWorld, 1.0f / BakeRate);
+		Simulator.TickMMDPhysicsOnComponentTransforms(ComponentTransforms, ComponentToWorld, FrameIndex == 0 ? 0.f : 1.0f / BakeRate);
 		WriteComponentTransformsToLocalFrame(RefSkeleton, ComponentTransforms, FrameIndex, LocalTransforms);
 		PumpBakePreview(ComponentTransforms, FrameIndex);
 	}

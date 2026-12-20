@@ -20,6 +20,7 @@
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameters.h"
+#include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -30,6 +31,7 @@
 #include "Stage/MMDStudioStyleState.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
+#include "UObject/UnrealType.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Animation/Skeleton.h"
 #include "Misc/AutomationTest.h"
@@ -261,7 +263,14 @@ namespace Private
 		for (const auto& Pair : Transfer.Textures) Instance->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Pair.Key), Pair.Value);
 		if (!Transfer.TintParameter.IsNone()) Instance->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(Transfer.TintParameter), Transfer.Tint);
 		if (Transfer.Scalar.IsSet()) Instance->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Transfer.ScalarParameter), Transfer.Scalar.GetValue());
-		Instance->PostEditChange();
+		// 新建且尚未注册的实例没有子实例或场景引用。交互更新仍刷新自身资源与参数 GUID，
+		// 同时避免 UE 为每个槽遍历全部材质实例、清空虚拟纹理缓存。复制已有实例仍走完整通知。
+		if (Original) Instance->PostEditChange();
+		else
+		{
+			FPropertyChangedEvent Change(nullptr, EPropertyChangeType::Interactive);
+			Instance->PostEditChangeProperty(Change);
+		}
 		return Instance;
 	}
 
@@ -758,8 +767,10 @@ namespace Private
 			else Result.SetArrayField(TEXT("value"), ColorArray(Change.Tint));
 			return true;
 		}
+		const double Start = FPlatformTime::Seconds();
 		FReplacementPlan Plan;
 		if (!PrepareReplacements(Component, Slot, Args, Action == TEXT("material.reset"), false, Plan, Error)) return false;
+		const double Prepared = FPlatformTime::Seconds();
 		// 先校验整组，再创建唯一实例。撤销只回退角色绑定，保留用户可以继续编辑的资产。
 		TArray<FString> Created;
 		if (Plan.bCreate)
@@ -775,7 +786,14 @@ namespace Private
 				Created.Add(Change.Replacement->GetPathName());
 			}
 		}
+		const double Saved = FPlatformTime::Seconds();
 		BindChanges(Component, Plan.Changes);
+		const double Finished = FPlatformTime::Seconds();
+		if (Finished - Start >= .05 || FParse::Param(FCommandLine::Get(), TEXT("MMDStudioPerf")))
+		{
+			UE_LOG(LogTemp, Display, TEXT("[MMDStudio.Material] %s slots=%d instances=%d prepare=%.2fms createSave=%.2fms bind=%.2fms"),
+				*Action, Plan.Changes.Num(), Created.Num(), (Prepared - Start) * 1000., (Saved - Prepared) * 1000., (Finished - Saved) * 1000.);
+		}
 		Result.SetArrayField(TEXT("created"), Strings(Created));
 		Result.SetNumberField(TEXT("changed"), Plan.Changes.Num());
 		Result.SetBoolField(TEXT("blend_changed"), Plan.bBlendChanged);

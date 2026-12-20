@@ -3,12 +3,18 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/Texture2D.h"
-#include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Rendering/MMDEndfieldFaceData.h"
+
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+#include "Animation/Skeleton.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "Misc/AutomationTest.h"
+#endif
 
 void UMMDHeadBoneSubsystem::Deinitialize()
 {
@@ -41,6 +47,34 @@ void UMMDHeadBoneSubsystem::BuildReferenceFrame(USkeletalMesh* Mesh, FHeadFrameC
 
 bool UMMDHeadBoneSubsystem::ApplyHeadFrame(USkeletalMeshComponent* Component, FHeadFrameCache& Frame)
 {
+	// 每次按当前槽位检查，换材质或原位编辑父材质后立即生效。无头部参数时跳过参考骨架与签名计算。
+	struct FHeadSlot
+	{
+		UMaterialInterface* Material;
+		int32 Index;
+		bool bForward;
+		bool bRight;
+		bool bPosition;
+	};
+	static const FHashedMaterialParameterInfo ForwardParam(ParamHeadForward);
+	static const FHashedMaterialParameterInfo RightParam(ParamHeadRight);
+	static const FHashedMaterialParameterInfo PositionParam(ParamHeadPositionRadius);
+	TArray<FHeadSlot, TInlineAllocator<16>> HeadSlots;
+	const int32 SlotCount = Component->GetNumMaterials();
+	for (int32 Slot = 0; Slot < SlotCount; ++Slot)
+	{
+		UMaterialInterface* Material = Component->GetMaterial(Slot);
+		if (!Material) continue;
+		FLinearColor Value;
+		const bool bForward = Material->GetVectorParameterValue(ForwardParam, Value);
+		const bool bRight = Material->GetVectorParameterValue(RightParam, Value);
+		const bool bPosition = Material->GetVectorParameterValue(PositionParam, Value);
+		if (bForward || bRight || bPosition)
+			HeadSlots.Add({Material, Slot, bForward, bRight, bPosition});
+	}
+	if (HeadSlots.IsEmpty()) return false;
+
+	TRACE_CPUPROFILER_EVENT_SCOPE(MMD_UpdateHeadFrame);
 	USkeletalMesh* Mesh = Component->GetSkeletalMeshAsset();
 	const UMMDEndfieldFaceData* Data = Mesh ? Mesh->GetAssetUserData<UMMDEndfieldFaceData>() : nullptr;
 	const bool bFrameChanged = Data && (Frame.DataVersion != Data->Version || Frame.BindingSignature != Data->ComputeBindingSignature()
@@ -87,18 +121,11 @@ bool UMMDHeadBoneSubsystem::ApplyHeadFrame(USkeletalMeshComponent* Component, FH
 		}
 	}
 	bool bWritten = false;
-	for (int32 Slot = 0; Slot < Component->GetNumMaterials(); ++Slot)
+	for (const FHeadSlot& HeadSlot : HeadSlots)
 	{
-		UMaterialInterface* Material = Component->GetMaterial(Slot);
-		if (!Material) continue;
-		FLinearColor Value;
-		const bool bForward = Material->GetVectorParameterValue(FMaterialParameterInfo(ParamHeadForward), Value);
-		const bool bRight = Material->GetVectorParameterValue(FMaterialParameterInfo(ParamHeadRight), Value);
-		const bool bPosition = Material->GetVectorParameterValue(FMaterialParameterInfo(ParamHeadPositionRadius), Value);
-		if (!bForward && !bRight && !bPosition) continue;
-		// 先确认参数存在，只为需要头部数据的槽创建 MID，复用已有角色 MID。
-		UMaterialInstanceDynamic* Dynamic = Cast<UMaterialInstanceDynamic>(Material);
-		if (!Dynamic) Dynamic = Component->CreateDynamicMaterialInstance(Slot, Material);
+		const int32 Slot = HeadSlot.Index;
+		UMaterialInstanceDynamic* Dynamic = Cast<UMaterialInstanceDynamic>(HeadSlot.Material);
+		if (!Dynamic) Dynamic = Component->CreateDynamicMaterialInstance(Slot, HeadSlot.Material);
 		if (!Dynamic) continue;
 		if (bCacheRebuilt || Frame.BoundMaterials.FindRef(Slot).Get() != Dynamic)
 		{
@@ -130,9 +157,9 @@ bool UMMDHeadBoneSubsystem::ApplyHeadFrame(USkeletalMeshComponent* Component, FH
 					Dynamic->SetScalarParameterValue(UMMDEndfieldFaceData::DirectionEnabledParameter, Texture ? 1.0f : 0.0f);
 			}
 		}
-		if (bForward) Dynamic->SetVectorParameterValue(ParamHeadForward, Forward);
-		if (bRight) Dynamic->SetVectorParameterValue(ParamHeadRight, Right);
-		if (bPosition) Dynamic->SetVectorParameterValue(ParamHeadPositionRadius, PositionRadius);
+		if (HeadSlot.bForward) Dynamic->SetVectorParameterValue(ParamHeadForward, Forward);
+		if (HeadSlot.bRight) Dynamic->SetVectorParameterValue(ParamHeadRight, Right);
+		if (HeadSlot.bPosition) Dynamic->SetVectorParameterValue(ParamHeadPositionRadius, PositionRadius);
 		bWritten = true;
 	}
 	return bValid && bWritten;
@@ -166,3 +193,64 @@ void UMMDHeadBoneSubsystem::Tick(float DeltaTime)
 		for (USkeletalMeshComponent* Component : Components) UpdateComponentHeadFrame(Component);
 	}
 }
+
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMMDHeadMaterialFilterTest, "Ue5MMDTools.Rendering.HeadMaterialFilter",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
+
+bool FMMDHeadMaterialFilterTest::RunTest(const FString& Parameters)
+{
+	UMaterialInterface* Standard = LoadObject<UMaterialInterface>(nullptr,
+		TEXT("/Ue5MMDTools/Resources/MaterialInstance/M_MMDStandard_Opaque.M_MMDStandard_Opaque"));
+	UMaterialInterface* Face = LoadObject<UMaterialInterface>(nullptr,
+		TEXT("/Ue5MMDTools/Stages/Materials/EndfieldV2/M_MMD_EndfieldV2_Face_Opaque.M_MMD_EndfieldV2_Face_Opaque"));
+	if (!TestNotNull(TEXT("MMD 经典材质"), Standard) || !TestNotNull(TEXT("头部材质"), Face)) return false;
+
+	USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage());
+	const auto SetHeadHeight = [](USkeletalMesh* Target, double Height)
+	{
+		FReferenceSkeleton Reference;
+		{
+			FReferenceSkeletonModifier Modifier(Reference, nullptr);
+			Modifier.Add(FMeshBoneInfo(TEXT("Root"), TEXT("Root"), INDEX_NONE), FTransform::Identity);
+			Modifier.Add(FMeshBoneInfo(TEXT("Head"), TEXT("Head"), 0), FTransform(FVector(0, 0, Height)));
+		}
+		Target->SetRefSkeleton(Reference);
+		if (!Target->GetSkeleton()) Target->SetSkeleton(NewObject<USkeleton>(GetTransientPackage()));
+	};
+	SetHeadHeight(Mesh, 10.0);
+	Mesh->GetMaterials().SetNum(2);
+	USkeletalMeshComponent* Component = NewObject<USkeletalMeshComponent>(GetTransientPackage());
+	Component->SetSkeletalMesh(Mesh);
+	Component->SetMaterial(0, Standard);
+	UMaterialInstanceConstant* Editable = NewObject<UMaterialInstanceConstant>(GetTransientPackage(), NAME_None, RF_Transient);
+	Editable->SetParentEditorOnly(Standard, false);
+	Component->SetMaterial(1, Editable);
+	UMMDHeadBoneSubsystem::FHeadFrameCache Frame;
+	UMMDHeadBoneSubsystem::ApplyHeadFrame(Component, Frame);
+	TestFalse(TEXT("经典材质跳过参考骨架计算"), Frame.bInitialized);
+	Editable->SetParentEditorOnly(Face, false);
+	UMMDHeadBoneSubsystem::ApplyHeadFrame(Component, Frame);
+	if (!TestTrue(TEXT("原位更改父材质后仅绑定头部槽"), Frame.Reference.bValid && Frame.BoundMaterials.Num() == 1
+		&& Frame.BoundMaterials.FindRef(1).IsValid() && Component->GetMaterial(0) == Standard)) return false;
+	const FString OldSignature = Frame.LiveSkeletonSignature;
+	Component->SetMaterial(1, Standard);
+	SetHeadHeight(Mesh, 20.0);
+	UMMDHeadBoneSubsystem::ApplyHeadFrame(Component, Frame);
+	TestEqual(TEXT("没有头部材质时跳过原位重导签名检查"), Frame.LiveSkeletonSignature, OldSignature);
+	Component->SetMaterial(1, Face);
+	UMMDHeadBoneSubsystem::ApplyHeadFrame(Component, Frame);
+	TestTrue(TEXT("切回头部材质立即识别原位重导"), Frame.LiveSkeletonSignature != OldSignature
+		&& Frame.Reference.bValid && FMath::IsNearlyEqual(Frame.Reference.Radius, 24.0f));
+	USkeletalMesh* Replacement = NewObject<USkeletalMesh>(GetTransientPackage());
+	SetHeadHeight(Replacement, 30.0);
+	Replacement->GetMaterials().SetNum(1);
+	Component->SetSkeletalMesh(Replacement);
+	Component->SetMaterial(0, Face);
+	UMMDHeadBoneSubsystem::ApplyHeadFrame(Component, Frame);
+	TestTrue(TEXT("换网格后重建头部框架并移除旧槽绑定"), Frame.Mesh.Get() == Replacement
+		&& Frame.Reference.bValid && FMath::IsNearlyEqual(Frame.Reference.Radius, 36.0f)
+		&& Frame.BoundMaterials.Num() == 1 && Frame.BoundMaterials.FindRef(0).IsValid());
+	return true;
+}
+#endif

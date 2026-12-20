@@ -3,14 +3,15 @@
 #include "Animation/AnimInstanceProxy.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Import/MMDModelDataAsset.h"
+#include "Physics/MMDPhysicsProfile.h"
+#include <limits>
 
 
-// Internal config (previously console vars). Adjust defaults here instead of console commands.
-#pragma region  工具函数
-static constexpr float MMD_SCALE = 0.08f; // PMX->真实米缩放 (1 PMX unit -> 0.08 m)
-static constexpr float UE_CM_PER_M = 100.f;
-static constexpr float UNIT_SCALE = MMD_SCALE * UE_CM_PER_M;
-static FORCEINLINE FTransform BulletToUE(const btTransform& Bt, float UnitScale = UNIT_SCALE)
+// 弹簧刚度和惯量使用 PMX 单位，只有 UE 输入输出与面板重力需要换算。
+static constexpr double UnitScale = 8.;
+static constexpr double UnitsPerMeter = 100. / UnitScale;
+static FORCEINLINE FTransform BulletToUE(const btTransform& Bt)
 {
     const btVector3 P = Bt.getOrigin();
     // Bullet: (Xb, Yb, Zb)  -> UE: (Xu, Yu, Zu)
@@ -24,7 +25,7 @@ static FORCEINLINE FTransform BulletToUE(const btTransform& Bt, float UnitScale 
 
     return FTransform(UEQuat, UEPos, FVector(1.f));
 }
-static FORCEINLINE btTransform UEToBullet(const FTransform& UE, float UnitScale = UNIT_SCALE)
+static FORCEINLINE btTransform UEToBullet(const FTransform& UE)
 {
     const FVector P = UE.GetLocation();
     // 逆变换： UE(X, Y, Z) -> Bullet( X, Z, -Y ) / UnitScale (because Bullet units = PMX units)
@@ -40,44 +41,11 @@ static FORCEINLINE btTransform UEToBullet(const FTransform& UE, float UnitScale 
 }
 FTransform FMMDPhysicsSimulator::ModelTransform(const FVector& Position, const FVector& Rotation)
 {
-    // PMX Position → UE
-    FVector UEPos = FVector(
-        Position.X,
-        -Position.Z,
-        Position.Y
-    )*UNIT_SCALE;
-
-    const FRotator Rot(
-        FMath::RadiansToDegrees(Rotation.X),
-        FMath::RadiansToDegrees(Rotation.Z),
-        FMath::RadiansToDegrees(-Rotation.Y)
-    );
-
-    return FTransform(Rot.Quaternion(), UEPos);
-}
-btVector3 PMXToBulletPos(const FVector& PMXPos)
-{
-    return btVector3(
-        PMXPos.X * MMD_SCALE,
-        PMXPos.Z * MMD_SCALE,
-        -PMXPos.Y * MMD_SCALE
-    );
-}
-static FTransform PMXToUETransform(const FVector& P, const FVector& RotRad)
-{
-    FVector PosUE(
-        P.X * MMD_SCALE,
-        -P.Z * MMD_SCALE,
-        P.Y * MMD_SCALE
-    );
-
-    FRotator Rot(
-        RotRad.X,
-        RotRad.Z,
-        -RotRad.Y
-    );
-
-    return FTransform(Rot.Quaternion(), PosUE);
+    // PMX 弧度按 Ry * Rx * Rz 合成后再换轴，和导入的骨骼四元数一致。
+    btQuaternion Q;
+    Q.setEuler(Rotation.Y, Rotation.X, Rotation.Z);
+    const FQuat Orientation(Q.x(), -Q.z(), Q.y(), Q.w());
+    return FTransform(Orientation.GetNormalized(), FVector(Position.X, -Position.Z, Position.Y) * UnitScale);
 }
 static btCollisionShape* CreateCollisionShape(const FMMDPhysicsRigidBodyData& Rigid)
 {
@@ -85,27 +53,21 @@ static btCollisionShape* CreateCollisionShape(const FMMDPhysicsRigidBodyData& Ri
     {
     case 0: // Sphere
     {
-        const float Radius = Rigid.ShapeSize.X* MMD_SCALE;
+        const float Radius = Rigid.ShapeSize.X;
         return new btSphereShape(Radius);
     }
 
     case 1: // Box
     {
-        // PMX Size = full width/height/depth
-        // Bullet box expects half-extents !
-        const btVector3 HalfExtents(
-            (Rigid.ShapeSize.X * 0.5f* MMD_SCALE),
-            (Rigid.ShapeSize.Y * 0.5f* MMD_SCALE),
-            (Rigid.ShapeSize.Z * 0.5f* MMD_SCALE)
-        );
-
-        return new btBoxShape(HalfExtents);
+        // PMX 盒体保存三轴半长，btBoxShape 也接收半长。
+        return new btBoxShape(btVector3(Rigid.ShapeSize.X,
+            Rigid.ShapeSize.Y, Rigid.ShapeSize.Z));
     }
 
     case 2: // Capsule
     {
-        const float Radius = Rigid.ShapeSize.X* MMD_SCALE;
-        const float Height = Rigid.ShapeSize.Y* MMD_SCALE;
+        const float Radius = Rigid.ShapeSize.X;
+        const float Height = Rigid.ShapeSize.Y;
 
         // 在 MMD/Bullet 中：胶囊默认沿 Y 轴
         // 在 UE 中：胶囊沿 Z 轴，但这里我们是创建 Bullet 碰撞体，使用 Bullet 规范即可。
@@ -119,9 +81,9 @@ static btCollisionShape* CreateCollisionShape(const FMMDPhysicsRigidBodyData& Ri
         return new btSphereShape(1.0f);
     }
 }
-#pragma endregion
 
-bool FMMDPhysicsSimulator::InitializeFromPMX(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid, const TArray<FMMDPhysicsJointData>& SaveJoint,USkeletalMeshComponent* InSkelComp)
+bool FMMDPhysicsSimulator::InitializeFromPMX(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid, const TArray<FMMDPhysicsJointData>& SaveJoint,
+    USkeletalMeshComponent* InSkelComp, EMMDPhysicsStart Start)
 {
     if(!InSkelComp){ UE_LOG(LogTemp, Error, TEXT("InitializeFromPMX failed: SkeletalMeshComponent null")); return false; }
     Shutdown();
@@ -134,15 +96,16 @@ bool FMMDPhysicsSimulator::InitializeFromPMX(const TArray<FMMDPhysicsRigidBodyDa
         }
     }
     OwnerSkelComp=InSkelComp;
+    bInitializeMotion = Start == EMMDPhysicsStart::Motion;
     // 无刚体是合法模型，不需要创建 Bullet 世界。
     if (SaveRigid.IsEmpty())
     {
         bInitialized = true;
         return true;
     }
-    InitializeBulletWorld();
+    InitializeBulletWorld(SaveRigid.Num());
     InitializeRigidBody(SaveRigid);
-    InitializeJoints(SaveJoint);
+    InitializeJoints(SaveJoint, SaveRigid);
     bInitialized=true;
     bFirstSyncDone=false;
     return true;
@@ -150,18 +113,30 @@ bool FMMDPhysicsSimulator::InitializeFromPMX(const TArray<FMMDPhysicsRigidBodyDa
 
 void FMMDPhysicsSimulator::ConfigureSimulation(float InFixedTimeStep, int32 InMaxSubSteps)
 {
+    const float PreviousStep = FixedTimeStep;
     FixedTimeStep = FMath::Max(1.e-4f, InFixedTimeStep);
+    if (FixedTimeStep != PreviousStep && DynamicsWorld) ApplyDampedGravity();
     MaxSubSteps = FMath::Clamp(InMaxSubSteps, 1, 16);
     MaxDeltaSeconds = FMath::Max(1.f / 15.f, FixedTimeStep * MaxSubSteps);
+}
+
+void FMMDPhysicsSimulator::ApplyDampedGravity()
+{
+    // 原版先加重力再阻尼。当前 Bullet 先阻尼旧速度，重力增量需乘相同的单步衰减。
+    const btVector3 Gravity = DynamicsWorld->getGravity();
+    for (auto& RB : BulletRigidsRuntime)
+        if (!RB.Body->isStaticOrKinematicObject())
+            RB.Body->setGravity(Gravity * btPow(1. - RB.Body->getLinearDamping(), FixedTimeStep));
 }
 
 void FMMDPhysicsSimulator::ConfigureEnvironment(float Gravity, bool bFloor)
 {
     if (!DynamicsWorld) return;
-    DynamicsWorld->setGravity(btVector3(0.f, -Gravity, 0.f));
+    DynamicsWorld->setGravity(btVector3(0., -Gravity * UnitsPerMeter, 0.));
+    ApplyDampedGravity();
     if (bFloor && !FloorBody)
     {
-        // 世界坐标 Z=0，沿用 MMM 的第 16 碰撞组。
+        // 工作台可选地面位于世界 Z=0，使用第 16 碰撞组。
         FloorShape = new btStaticPlaneShape(btVector3(0, 1, 0), 0.f);
         FloorBody = new btRigidBody(0.f, nullptr, FloorShape);
         DynamicsWorld->addRigidBody(FloorBody, 1 << 15, 0xffff);
@@ -176,9 +151,22 @@ void FMMDPhysicsSimulator::ConfigureEnvironment(float Gravity, bool bFloor)
     }
 }
 
-void FMMDPhysicsSimulator::InitializeBulletWorld()
+#if WITH_EDITOR || WITH_DEV_AUTOMATION_TESTS
+TAtomic<uint64> FMMDPhysicsSimulator::WorldCreations(0);
+TAtomic<uint64> FMMDPhysicsSimulator::SimulationCalls(0);
+#endif
+
+void FMMDPhysicsSimulator::InitializeBulletWorld(int32 BodyCount)
 {
-    CollisionConfiguration = new btDefaultCollisionConfiguration();
+#if WITH_EDITOR || WITH_DEV_AUTOMATION_TESTS
+    ++WorldCreations;
+#endif
+    // 默认两池各预分配 4096 项。按角色规模预留，密集接触仍由 Bullet 动态分配。
+    btDefaultCollisionConstructionInfo Info;
+    const int32 Reserve = 4 * FMath::Clamp(BodyCount, 16, 1024);
+    Info.m_defaultMaxPersistentManifoldPoolSize = Reserve;
+    Info.m_defaultMaxCollisionAlgorithmPoolSize = Reserve;
+    CollisionConfiguration = new btDefaultCollisionConfiguration(Info);
     Dispatcher = new btCollisionDispatcher(CollisionConfiguration);
     Broadphase = new btDbvtBroadphase();
     Solver = new btSequentialImpulseConstraintSolver();
@@ -190,7 +178,7 @@ void FMMDPhysicsSimulator::InitializeBulletWorld()
         CollisionConfiguration
     );
 
-    DynamicsWorld->setGravity(btVector3(0.f, -9.8f, 0.f));
+    ConfigureEnvironment(UMMDPhysicsProfile::DefaultGravity, UMMDPhysicsProfile::DefaultFloor);
 }
 void FMMDPhysicsSimulator::InitializeRigidBody(const TArray<FMMDPhysicsRigidBodyData>& SaveRigid)
 {
@@ -224,124 +212,198 @@ void FMMDPhysicsSimulator::InitializeRigidBody(const TArray<FMMDPhysicsRigidBody
         }
     }
 
-    for(const FMMDPhysicsRigidBodyData& Rigid: SaveRigid)
+    USkeletalMesh* SourceMesh = OwnerSkelComp ? OwnerSkelComp->GetSkeletalMeshAsset() : nullptr;
+    const auto* UserData = SourceMesh ? SourceMesh->GetAssetUserData<UMMDSkeletalMeshUserData>() : nullptr;
+    const auto* Model = UserData ? UserData->ModelDataAsset.Get() : nullptr;
+    BulletRigidsRuntime.Reserve(SaveRigid.Num());
+    for (const FMMDPhysicsRigidBodyData& Rigid : SaveRigid)
     {
         BulletMMDRigidRuntime NewRigidBody;
         NewRigidBody.Shape = CreateCollisionShape(Rigid);
-		NewRigidBody.RelatedBoneIndex = Rigid.RelatedBoneIndex;
+        if (Model && !Model->Bones.IsEmpty())
+        {
+            // 导入时可能重排骨骼。优先按保存的映射绑定，避免驱动另一根骨骼。
+            if (Model->Bones.IsValidIndex(Rigid.RelatedBoneIndex))
+            {
+                const auto& Bone = Model->Bones[Rigid.RelatedBoneIndex];
+                const auto& Skeleton = SourceMesh->GetRefSkeleton();
+                NewRigidBody.MeshBoneIndex = RefCS.IsValidIndex(Bone.UEBoneIndex)
+                    && Skeleton.GetBoneName(Bone.UEBoneIndex) == Bone.UEBoneName
+                    ? Bone.UEBoneIndex : Skeleton.FindBoneIndex(Bone.UEBoneName);
+            }
+        }
+        else if (Rigid.RelatedBoneIndex >= 0 && Rigid.RelatedBoneIndex < MAX_int32)
+        {
+            // 旧模型只在 PMX 骨架前增加了一根导入根骨。
+            NewRigidBody.MeshBoneIndex = Rigid.RelatedBoneIndex + 1;
+        }
         // 1) 刚体世界 Transform（UE，cm）——PMX 刚体位置是模型空间（不是骨骼局部）
         const FTransform RigidCS = ModelTransform(Rigid.ShapePosition, Rigid.ShapeRotation);
         const FTransform RigidWS = RigidCS * C2W;
 
         // 2) 骨骼世界 Transform（UE，cm）
         FTransform BoneWS = C2W; // 默认 Root
-        if (Rigid.RelatedBoneIndex >= 0)
+        if (NewRigidBody.MeshBoneIndex != INDEX_NONE)
         {
-            const int32 SkelBoneIndex = Rigid.RelatedBoneIndex + 1; // +1 because mesh builder adds Root
+            const int32 SkelBoneIndex = NewRigidBody.MeshBoneIndex;
             if (RefCS.IsValidIndex(SkelBoneIndex))
             {
                 BoneWS = RefCS[SkelBoneIndex] * C2W;
             }
             else if (OwnerSkelComp && OwnerSkelComp->GetNumBones() > SkelBoneIndex)
             {
-                BoneWS = OwnerSkelComp->GetBoneTransform(SkelBoneIndex) * C2W;
+                BoneWS = OwnerSkelComp->GetBoneTransform(SkelBoneIndex);
             }
         }
 
         // 3) UE -> Bullet
-        const btTransform BoneWorldBT = UEToBullet(BoneWS, UE_CM_PER_M);
-        const btTransform RigidWorldBT = UEToBullet(RigidWS, UE_CM_PER_M);
+        const btTransform BoneWorldBT = UEToBullet(BoneWS);
+        const btTransform RigidWorldBT = UEToBullet(RigidWS);
 
         // 4) ShapeOffset = Bone -> Rigid 的局部偏移（Bullet）
         NewRigidBody.ShapeOffset = BoneWorldBT.inverse() * RigidWorldBT;
 
-        // 5) MotionState 用“刚体世界初始值”
-        FMMDMotionState* MotionState = new FMMDMotionState(RigidWS);
-        NewRigidBody.MotionState = MotionState;
-
-
-        
-        //FMMDMotionState* Motion = new FMMDMotionState(UEInit);
-
-        //NewRigidBody.Shape=CreateCollisionShape(Rigid);
-        //NewRigidBody.MotionState = new  FMMDMotionState(UEBoneTransform, UNIT_SCALE);
-
-        // 初始模式
+        NewRigidBody.InverseShapeOffset = NewRigidBody.ShapeOffset.getBasis().determinant() != 0
+            ? NewRigidBody.ShapeOffset.inverse() : btTransform::getIdentity();
         NewRigidBody.PhysicsMode = Rigid.PhysicsMode;
-
+        const bool bKinematic = Rigid.PhysicsMode == 0;
+        const btScalar Mass = bKinematic ? 0.f : Rigid.Mass;
         btVector3 Inertia(0,0,0);
-
-        btScalar Mass = btScalar(Rigid.Mass);
-        switch (Rigid.PhysicsMode)
+        if (!bKinematic && Rigid.ShapeType == 2)
         {
-        case 0:
-            Mass = 0.f; // Kinematic 刚体质量设为0
-            {
-                btRigidBody::btRigidBodyConstructionInfo CI(Mass, MotionState, NewRigidBody.Shape, Inertia);
-                CI.m_friction = (btScalar)Rigid.Friction;
-                CI.m_restitution = (btScalar)Rigid.Restitution;
-                CI.m_linearDamping = (btScalar)FMath::Clamp(Rigid.LinearDamping, 0.f, 0.99f);
-                CI.m_angularDamping = (btScalar)FMath::Clamp(Rigid.AngularDamping, 0.f, 0.99f);
-                NewRigidBody.Body = new btRigidBody(CI);
-                NewRigidBody.Body->setCollisionFlags(NewRigidBody.Body->getCollisionFlags() | btCollisionObject::CF_KINEMATIC_OBJECT);
-                NewRigidBody.Body->setActivationState(DISABLE_DEACTIVATION);
-            }
-            break;
-
-        case 1:
-            Mass = Rigid.Mass;
-            NewRigidBody.Shape->calculateLocalInertia(Mass, Inertia);
-            {
-                btRigidBody::btRigidBodyConstructionInfo CI(Mass, MotionState, NewRigidBody.Shape, Inertia);
-                CI.m_friction = (btScalar)Rigid.Friction;
-                CI.m_restitution = (btScalar)Rigid.Restitution;
-                CI.m_linearDamping = (btScalar)FMath::Clamp(Rigid.LinearDamping, 0.f, 0.99f);
-                CI.m_angularDamping = (btScalar)FMath::Clamp(Rigid.AngularDamping, 0.f, 0.99f);
-                NewRigidBody.Body = new btRigidBody(CI);
-                NewRigidBody.Body->setActivationState(DISABLE_DEACTIVATION);
-            }
-            break;
-
-        case 2:
-            Mass = Rigid.Mass;
-            NewRigidBody.Shape->calculateLocalInertia(Mass, Inertia);
-            {
-                btRigidBody::btRigidBodyConstructionInfo CI(Mass, MotionState, NewRigidBody.Shape, Inertia);
-                CI.m_friction = (btScalar)Rigid.Friction;
-                CI.m_restitution = (btScalar)Rigid.Restitution;
-                CI.m_linearDamping = (btScalar)FMath::Clamp(Rigid.LinearDamping, 0.f, 0.99f);
-                CI.m_angularDamping = (btScalar)FMath::Clamp(Rigid.AngularDamping, 0.f, 0.99f);
-                NewRigidBody.Body = new btRigidBody(CI);
-                NewRigidBody.Body->setActivationState(DISABLE_DEACTIVATION);
-            }
-            break;
-
-        default:
-            UE_LOG(LogTemp, Error, TEXT("InitializeRigidBody: invalid PhysicsMode %d"), Rigid.PhysicsMode);
-            delete NewRigidBody.MotionState;
-            delete NewRigidBody.Shape;
-            return;
+            // Bullet 2.82 的胶囊惯量按含边距的包围盒计算。只改变惯量，不扩大碰撞几何。
+            const auto* Capsule = static_cast<const btCapsuleShape*>(NewRigidBody.Shape);
+            const btScalar Width = 2. * (Capsule->getRadius() + CONVEX_DISTANCE_MARGIN);
+            const btScalar Height = Width + 2. * Capsule->getHalfHeight();
+            const btScalar Transverse = Width * Width + Height * Height;
+            Inertia = btVector3(Transverse, 2. * Width * Width, Transverse) * (Mass * .08333333);
         }
-        // 碰撞组与掩码
-        const int BulletGroup = 1 << Rigid.CollisionGroup;
-        const int BulletMask = Rigid.CollisionMask;
-        NewRigidBody.CollisionGroup = BulletGroup;
-        NewRigidBody.CollisionMask  = BulletMask;
-
-        // 添加到世界（所有模式都添加，方便统一接触检测）
-        DynamicsWorld->addRigidBody(NewRigidBody.Body, NewRigidBody.CollisionGroup, NewRigidBody.CollisionMask);
-
-        // 起始 Bullet 世界 -> UE 世界
-        BulletRigidsRuntime.Add(NewRigidBody);
+        else if (!bKinematic) NewRigidBody.Shape->calculateLocalInertia(Mass, Inertia);
+        // 只有运动学刚体需要 Bullet 从运动状态读回骨骼。动态刚体直接读世界变换，省去插值回调。
+        if (bKinematic) NewRigidBody.MotionState = new btDefaultMotionState(RigidWorldBT);
+        btRigidBody::btRigidBodyConstructionInfo CI(Mass, NewRigidBody.MotionState, NewRigidBody.Shape, Inertia);
+        if (!bKinematic) CI.m_startWorldTransform = RigidWorldBT;
+        CI.m_friction = Rigid.Friction;
+        CI.m_restitution = Rigid.Restitution;
+        CI.m_linearDamping = FMath::Clamp(Rigid.LinearDamping, 0.f, 1.f);
+        CI.m_angularDamping = FMath::Clamp(Rigid.AngularDamping, 0.f, 1.f);
+        NewRigidBody.Body = new btRigidBody(CI);
+        if (bKinematic)
+            NewRigidBody.Body->setCollisionFlags(NewRigidBody.Body->getCollisionFlags() | btCollisionObject::CF_KINEMATIC_OBJECT);
+        NewRigidBody.Body->setActivationState(DISABLE_DEACTIVATION);
+        DynamicsWorld->addRigidBody(NewRigidBody.Body, 1 << Rigid.CollisionGroup, Rigid.CollisionMask);
+        const int32 Index = BulletRigidsRuntime.Add(NewRigidBody);
+        if (NewRigidBody.MeshBoneIndex == INDEX_NONE) continue;
+        if (bKinematic) DrivenByBones.Add(Index);
+        if (!bKinematic) DrivingBones.Add(Index);
+        if (Rigid.PhysicsMode == 2) AlignedBodies.Add(Index);
+    }
+    ApplyDampedGravity();
+    if (DrivingBones.IsEmpty()) return;
+    if (!AlignedBodies.IsEmpty()) SolvedBones.SetNum(BulletRigidsRuntime.Num());
+    // 刚体顺序与骨架层级无关。初始化时查找最近的物理祖先，按父到子校正。
+    if (const USkeletalMesh* Mesh = OwnerSkelComp ? OwnerSkelComp->GetSkeletalMeshAsset() : nullptr)
+    {
+        const auto& Skeleton = Mesh->GetRefSkeleton();
+        TArray<int32> Closest;
+        Closest.Init(INDEX_NONE, RefCS.Num());
+        for (int32 Index : DrivingBones)
+        {
+            const int32 Bone = BulletRigidsRuntime[Index].MeshBoneIndex;
+            if (Closest.IsValidIndex(Bone)) Closest[Bone] = Index;
+        }
+        for (int32 Bone = 1; Bone < Closest.Num(); ++Bone)
+        {
+            const int32 Parent = Skeleton.GetParentIndex(Bone);
+            if (Closest[Bone] != INDEX_NONE || !Closest.IsValidIndex(Parent) || Closest[Parent] == INDEX_NONE) continue;
+            Closest[Bone] = Closest[Parent];
+            InheritedBones.Add({Bone, Parent, FTransform::Identity});
+        }
+        for (int32 Index : AlignedBodies)
+        {
+            auto& RB = BulletRigidsRuntime[Index];
+            if (!Closest.IsValidIndex(RB.MeshBoneIndex)) continue;
+            const int32 Parent = Skeleton.GetParentIndex(RB.MeshBoneIndex);
+            if (Closest.IsValidIndex(Parent)) RB.DrivenAncestor = Closest[Parent];
+        }
+        AlignedBodies.Sort([this](int32 A, int32 B)
+        {
+            return BulletRigidsRuntime[A].MeshBoneIndex < BulletRigidsRuntime[B].MeshBoneIndex;
+        });
     }
 }
 
-void FMMDPhysicsSimulator::InitializeJoints(const TArray<FMMDPhysicsJointData>& SaveJoint)
+namespace
+{
+    // PMX 的刚体和关节是模型空间单精度数据。先按原精度算逆变换的平移，再叠加关节位置。
+    // 合并成 Rᵀ(J-P) 会改变本来正好落在零限位上的轴。
+    FVector3f InitialPivot(const FMMDPhysicsRigidBodyData& Body, const FVector3f& Joint)
+    {
+        // 直接在 PMX 坐标系展开 Ry * Rx * Rz，避免半角四元数归一化改变末位。
+        const FVector3f R(Body.ShapeRotation);
+        const float Sx = FMath::Sin(R.X), Cx = FMath::Cos(R.X);
+        const float Sy = FMath::Sin(R.Y), Cy = FMath::Cos(R.Y);
+        const float Sz = FMath::Sin(R.Z), Cz = FMath::Cos(R.Z);
+        const FVector3f Rows[] = {
+            {Cy*Cz + Sx*Sy*Sz, -Cy*Sz + Sx*Sy*Cz, Cx*Sy},
+            {Cx*Sz, Cx*Cz, -Sx},
+            {-Sy*Cz + Sx*Cy*Sz, Sy*Sz + Sx*Cy*Cz, Cx*Cy}
+        };
+        const FVector3f P(Body.ShapePosition);
+        FVector3f Local;
+        for (int32 Axis = 0; Axis < 3; ++Axis)
+        {
+            const FVector3f Column(Rows[0][Axis], Rows[1][Axis], Rows[2][Axis]);
+            Local[Axis] = FVector3f::DotProduct(Column, Joint) - FVector3f::DotProduct(Column, P);
+        }
+        return P + FVector3f(FVector3f::DotProduct(Rows[0], Local), FVector3f::DotProduct(Rows[1], Local),
+            FVector3f::DotProduct(Rows[2], Local));
+    }
+
+    class FMMDMotionJoint final : public btGeneric6DofSpringConstraint
+    {
+    public:
+        FMMDMotionJoint(btRigidBody& A, btRigidBody& B, const btTransform& FrameA, const btTransform& FrameB,
+            const FVector3f& Offset, const FVector& Position)
+            : btGeneric6DofSpringConstraint(A, B, FrameA, FrameB, true), InitialOffset(Offset),
+              ModelExtent(FMath::Max(1., Position.GetAbsMax())) {}
+
+        void getInfo1(btConstraintInfo1* Info) override
+        {
+            btGeneric6DofSpringConstraint::getInfo1(Info);
+            if (!bFirst) return;
+            bFirst = false;
+            // 只消除同一运动经过双精度变换链后引入的舍入残差。真实分离和非零限位保持 Bullet 原判定。
+            const btVector3 Origin = m_calculatedTransformA.getOrigin().absolute();
+            const double Extent = FMath::Max(ModelExtent, Origin[Origin.maxAxis()]);
+            const double Roundoff = 64. * std::numeric_limits<double>::epsilon() * Extent;
+            if (m_calculatedLinearDiff.length2() > Roundoff * Roundoff) return;
+            for (int32 Axis = 0; Axis < 3; ++Axis)
+            {
+                if (m_linearLimits.m_lowerLimit[Axis] != 0. || m_linearLimits.m_upperLimit[Axis] != 0.) continue;
+                const bool bWasActive = m_linearLimits.needApplyForce(Axis);
+                // 弹簧读位移，限位读越界状态。两者必须使用同一个初始值，马达行始终保留。
+                m_calculatedLinearDiff[Axis] = m_linearLimits.m_currentLinearDiff[Axis] = InitialOffset[Axis];
+                m_linearLimits.testLimitValue(Axis, InitialOffset[Axis]);
+                const int32 Change = int32(m_linearLimits.needApplyForce(Axis)) - int32(bWasActive);
+                Info->m_numConstraintRows += Change;
+                Info->nub -= Change;
+            }
+        }
+    private:
+        FVector3f InitialOffset;
+        double ModelExtent;
+        bool bFirst = true;
+    };
+}
+
+void FMMDPhysicsSimulator::InitializeJoints(const TArray<FMMDPhysicsJointData>& SaveJoint, TConstArrayView<FMMDPhysicsRigidBodyData> Bodies)
 {
     if (SaveJoint.Num() <= 0)
     {
         return;
     }
+    BulletJoints.Reserve(SaveJoint.Num());
     for (const FMMDPhysicsJointData& Joint : SaveJoint) {
 
         if (Joint.RigidBodyIndexA < 0 || Joint.RigidBodyIndexA >= BulletRigidsRuntime.Num() ||
@@ -360,21 +422,37 @@ void FMMDPhysicsSimulator::InitializeJoints(const TArray<FMMDPhysicsJointData>& 
         const FTransform C2W = OwnerSkelComp ? OwnerSkelComp->GetComponentTransform() : FTransform::Identity;
         const FTransform JointUE = ModelTransform(Joint.Position, Joint.Rotation) * C2W;
 
-        const btTransform JointTr = UEToBullet(JointUE, UE_CM_PER_M);
+        const btTransform JointTr = UEToBullet(JointUE);
 
         btTransform FrameA = BodyA->getWorldTransform().inverse() * JointTr;
         btTransform FrameB = BodyB->getWorldTransform().inverse() * JointTr;
 
-        btGeneric6DofSpringConstraint* Constraint = new btGeneric6DofSpringConstraint(*BodyA, *BodyB, FrameA, FrameB, true);
+        btGeneric6DofSpringConstraint* Constraint;
+        // 只重建跟骨刚体与动态刚体之间的起始锚点，动态链的内部约束按求解器姿态计算。
+        const bool bBoneAnchor = (BodyA->isKinematicObject() && !BodyB->isStaticOrKinematicObject())
+            || (BodyB->isKinematicObject() && !BodyA->isStaticOrKinematicObject());
+        if (bInitializeMotion && bBoneAnchor && Joint.JointType == 0 && Bodies.Num() == BulletRigidsRuntime.Num()
+            && C2W.GetScale3D().Equals(FVector::OneVector))
+        {
+            const FVector3f Point(Joint.Position);
+            const FVector3f Delta = InitialPivot(Bodies[Joint.RigidBodyIndexB], Point) - InitialPivot(Bodies[Joint.RigidBodyIndexA], Point);
+            const FQuat4f Basis = FQuat4f(ModelTransform(FVector::ZeroVector, Joint.Rotation).GetRotation());
+            const FVector3f Local = Basis.UnrotateVector(FVector3f(Delta.X, -Delta.Z, Delta.Y));
+            Constraint = new FMMDMotionJoint(*BodyA, *BodyB, FrameA, FrameB, FVector3f(Local.X, Local.Z, -Local.Y), Joint.Position);
+        }
+        else Constraint = new btGeneric6DofSpringConstraint(*BodyA, *BodyB, FrameA, FrameB, true);
+        // 9.32 限位与摆锤实测。使用旧版关节力臂，仅调整关节回正，保留接触参数。
+        Constraint->setUseFrameOffset(false);
+        for (int Axis = 0; Axis < 6; ++Axis) Constraint->setParam(BT_CONSTRAINT_STOP_ERP, .5, Axis);
         Constraint->setLinearLowerLimit(btVector3(
-            Joint.LimitPositionMin.X * MMD_SCALE,
-            Joint.LimitPositionMin.Y * MMD_SCALE,
-            Joint.LimitPositionMin.Z * MMD_SCALE
+            Joint.LimitPositionMin.X,
+            Joint.LimitPositionMin.Y,
+            Joint.LimitPositionMin.Z
         ));
         Constraint->setLinearUpperLimit(btVector3(
-            Joint.LimitPositionMax.X * MMD_SCALE,
-            Joint.LimitPositionMax.Y * MMD_SCALE,
-            Joint.LimitPositionMax.Z * MMD_SCALE
+            Joint.LimitPositionMax.X,
+            Joint.LimitPositionMax.Y,
+            Joint.LimitPositionMax.Z
         ));
         Constraint->setAngularLowerLimit(btVector3(Joint.LimitRotationMin.X, Joint.LimitRotationMin.Y, Joint.LimitRotationMin.Z));
         Constraint->setAngularUpperLimit(btVector3(Joint.LimitRotationMax.X, Joint.LimitRotationMax.Y, Joint.LimitRotationMax.Z));
@@ -395,280 +473,122 @@ void FMMDPhysicsSimulator::InitializeJoints(const TArray<FMMDPhysicsJointData>& 
     }
 }
 
-void FMMDPhysicsSimulator::PreSyncKinematicFromBones(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms)
-{
-	const FBoneContainer& BoneContainer = InPose.AnimInstanceProxy->GetRequiredBones();
-    if(!DynamicsWorld) return;
-
-    for (BulletMMDRigidRuntime& RB : BulletRigidsRuntime) {
-        if (!RB.Body || !RB.Body->getMotionState()) continue;
-        if (RB.RelatedBoneIndex < 0) continue;
-        if (RB.PhysicsMode != 0 && RB.PhysicsMode != 2) continue;
-        const int32 BoneIdx = RB.RelatedBoneIndex+1;
-        
-        FCompactPoseBoneIndex CPIndex = BoneContainer.MakeCompactPoseIndex(FMeshPoseBoneIndex(BoneIdx));
-        if (!CPIndex.IsValid())continue;
-
-        const FTransform BoneCS = InPose.Pose.GetComponentSpaceTransform(CPIndex);
-        const FTransform C2W = InPose.AnimInstanceProxy->GetComponentTransform();
-        //ue世界的骨骼坐标
-        const FTransform BoneWorld = BoneCS * C2W;
-        const btTransform BoneWorldBT = UEToBullet(BoneWorld, UE_CM_PER_M);
-        const btTransform RigidWorldBT = BoneWorldBT * RB.ShapeOffset;
-
-        if (RB.PhysicsMode == 0)
-        {
-            // 0 = Kinematic: fully follow bone.
-            RB.Body->setWorldTransform(RigidWorldBT);
-            RB.Body->getMotionState()->setWorldTransform(RigidWorldBT);
-        }
-        else
-        {
-            // 2 = BoneTracked: lock translation to bone, keep current rotation (physics-driven).
-            btTransform Cur = RB.Body->getWorldTransform();
-            Cur.setOrigin(RigidWorldBT.getOrigin());
-            RB.Body->setWorldTransform(Cur);
-            RB.Body->getMotionState()->setWorldTransform(Cur);
-            RB.Body->setLinearVelocity(btVector3(0, 0, 0));
-        }
-    }
-}
-
-void FMMDPhysicsSimulator::SyncRigidBodiesFromBones(FComponentSpacePoseContext& InPose, bool bResetVelocities)
+template<typename ReadBone, typename WriteBone>
+void FMMDPhysicsSimulator::TickPose(const FTransform& ComponentToWorld, float DeltaSeconds, ReadBone Read, WriteBone Write)
 {
     if (!DynamicsWorld) return;
-
-    const FBoneContainer& BoneContainer = InPose.AnimInstanceProxy->GetRequiredBones();
-    const FTransform C2W = InPose.AnimInstanceProxy->GetComponentTransform();
-
-    for (BulletMMDRigidRuntime& RB : BulletRigidsRuntime)
+    const bool bFirst = !bFirstSyncDone;
+    // 模式 2 仅校正输出骨骼。持续重置刚体中心会拉扯相连的动态刚体。
+    const int32 Count = bFirst ? BulletRigidsRuntime.Num() : DrivenByBones.Num();
+    for (int32 I = 0; I < Count; ++I)
     {
-        if (!RB.Body || !RB.Body->getMotionState()) continue;
-        if (RB.RelatedBoneIndex < 0) continue;
-
-        const int32 BoneIdx = RB.RelatedBoneIndex + 1;
-        const FCompactPoseBoneIndex CPIndex = BoneContainer.MakeCompactPoseIndex(FMeshPoseBoneIndex(BoneIdx));
-        if (!CPIndex.IsValid()) continue;
-
-        const FTransform BoneCS = InPose.Pose.GetComponentSpaceTransform(CPIndex);
-        const FTransform BoneWorld = BoneCS * C2W;
-        const btTransform BoneWorldBT = UEToBullet(BoneWorld, UE_CM_PER_M);
-        const btTransform RigidWorldBT = BoneWorldBT * RB.ShapeOffset;
-
-        RB.Body->setWorldTransform(RigidWorldBT);
-        RB.Body->getMotionState()->setWorldTransform(RigidWorldBT);
-
-        if (bResetVelocities)
+        const auto& RB = BulletRigidsRuntime[bFirst ? I : DrivenByBones[I]];
+        FTransform BoneCS;
+        if (RB.MeshBoneIndex == INDEX_NONE || !Read(RB.MeshBoneIndex, BoneCS)) continue;
+        const btTransform BoneWorld = UEToBullet(BoneCS * ComponentToWorld);
+        const btTransform Target = BoneWorld * RB.ShapeOffset;
+        RB.Body->setWorldTransform(Target);
+        if (RB.MotionState) RB.MotionState->setWorldTransform(Target);
+        if (bFirst)
         {
+            RB.Body->setInterpolationWorldTransform(Target);
+            if (!RB.Body->isStaticOrKinematicObject()) RB.Body->updateInertiaTensor();
             RB.Body->setLinearVelocity(btVector3(0, 0, 0));
             RB.Body->setAngularVelocity(btVector3(0, 0, 0));
             RB.Body->clearForces();
             RB.Body->activate(true);
         }
     }
-}
-
-void FMMDPhysicsSimulator::SyncRigidBodiesFromComponentTransforms(const TArray<FTransform>& ComponentTransforms, const FTransform& ComponentToWorld, bool bResetVelocities)
-{
-    if (!DynamicsWorld) return;
-
-    for (BulletMMDRigidRuntime& RB : BulletRigidsRuntime)
-    {
-        if (!RB.Body || !RB.Body->getMotionState()) continue;
-        if (RB.RelatedBoneIndex < 0) continue;
-
-        const int32 BoneIdx = RB.RelatedBoneIndex + 1;
-        if (!ComponentTransforms.IsValidIndex(BoneIdx)) continue;
-
-        const FTransform BoneWorld = ComponentTransforms[BoneIdx] * ComponentToWorld;
-        const btTransform BoneWorldBT = UEToBullet(BoneWorld, UE_CM_PER_M);
-        const btTransform RigidWorldBT = BoneWorldBT * RB.ShapeOffset;
-
-        RB.Body->setWorldTransform(RigidWorldBT);
-        RB.Body->getMotionState()->setWorldTransform(RigidWorldBT);
-
-        if (bResetVelocities)
-        {
-            RB.Body->setLinearVelocity(btVector3(0, 0, 0));
-            RB.Body->setAngularVelocity(btVector3(0, 0, 0));
-            RB.Body->clearForces();
-            RB.Body->activate(true);
-        }
-    }
-}
-
-void FMMDPhysicsSimulator::PostSyncBonesFromPhysics(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms)
-{
-    if(!DynamicsWorld) return;
-
-    const FBoneContainer& BoneContainer = InPose.AnimInstanceProxy->GetRequiredBones();
-
-	//const float MaxRotDeg = FMath::Clamp(GPhysCfg.MaxRotAngle, 10.f, 180.f);
-
-    for (const BulletMMDRigidRuntime& RB : BulletRigidsRuntime)
-    {
-		if (!RB.Body || !RB.Body->getMotionState()) continue;
-
-		if (RB.PhysicsMode == 0) continue; // Kinematic 刚体跳过
-
-        if (RB.RelatedBoneIndex < 0) continue;
-		const int32 BoneIdx = RB.RelatedBoneIndex + 1;
-        if (BoneIdx < 0) continue;
-
-        const FCompactPoseBoneIndex CompactIdx=BoneContainer.MakeCompactPoseIndex(FMeshPoseBoneIndex(BoneIdx));
-        if (!CompactIdx.IsValid()) continue;
-
-		const btTransform RigidWorldBT = RB.Body->getWorldTransform();
-
-        btTransform BoneWorldBT = RigidWorldBT;
-        if (RB.ShapeOffset.getBasis().determinant() != 0) // 简单防御
-        {
-            btTransform InvOffset = RB.ShapeOffset.inverse();
-            BoneWorldBT = RigidWorldBT * InvOffset;
-        }
-        const FTransform BoneWorldUE = BulletToUE(BoneWorldBT, UE_CM_PER_M);
-
-		const FTransform C2W = InPose.AnimInstanceProxy->GetComponentTransform();
-        FTransform TargetCS=BoneWorldUE * C2W.Inverse();
-
-		OutBoneTransforms.Add(FBoneTransform(CompactIdx, TargetCS));
-    }
-}
-
-void FMMDPhysicsSimulator::TickMMDPhysics(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms)
-{
-    //if (!DynamicsWorld) return;
-
-    if (!bFirstSyncDone)
-    {
-        SyncRigidBodiesFromBones(InPose, true);
-        bFirstSyncDone = true;
-    }
-
-    PreSyncKinematicFromBones(InPose, OutBoneTransforms);
-
-    const float DeltaTime = InPose.AnimInstanceProxy->GetDeltaSeconds();
-    StepSimulationMMD(DeltaTime);
-
-    PostSyncBonesFromPhysics(InPose, OutBoneTransforms);
-}
-
-void FMMDPhysicsSimulator::TickMMDPhysicsOnComponentTransforms(TArray<FTransform>& InOutComponentTransforms, const FTransform& ComponentToWorld, float DeltaSeconds)
-{
-    if (!DynamicsWorld) return;
-
-    if (!bFirstSyncDone)
-    {
-        SyncRigidBodiesFromComponentTransforms(InOutComponentTransforms, ComponentToWorld, true);
-        bFirstSyncDone = true;
-    }
-
-    for (BulletMMDRigidRuntime& RB : BulletRigidsRuntime)
-    {
-        if (!RB.Body || !RB.Body->getMotionState()) continue;
-        if (RB.RelatedBoneIndex < 0) continue;
-        if (RB.PhysicsMode != 0 && RB.PhysicsMode != 2) continue;
-
-        const int32 BoneIdx = RB.RelatedBoneIndex + 1;
-        if (!InOutComponentTransforms.IsValidIndex(BoneIdx)) continue;
-
-        const FTransform BoneWorld = InOutComponentTransforms[BoneIdx] * ComponentToWorld;
-        const btTransform BoneWorldBT = UEToBullet(BoneWorld, UE_CM_PER_M);
-        const btTransform RigidWorldBT = BoneWorldBT * RB.ShapeOffset;
-
-        if (RB.PhysicsMode == 0)
-        {
-            RB.Body->setWorldTransform(RigidWorldBT);
-            RB.Body->getMotionState()->setWorldTransform(RigidWorldBT);
-        }
-        else
-        {
-            btTransform Cur = RB.Body->getWorldTransform();
-            Cur.setOrigin(RigidWorldBT.getOrigin());
-            RB.Body->setWorldTransform(Cur);
-            RB.Body->getMotionState()->setWorldTransform(Cur);
-            RB.Body->setLinearVelocity(btVector3(0, 0, 0));
-        }
-    }
-
+    bFirstSyncDone = true;
+    // 9.32 追踪模式加载动作时，第 0 帧已求解一个固定步。只放模型时从静止开始。
+    if (bFirst && bInitializeMotion) StepSimulationMMD(FixedTimeStep);
     StepSimulationMMD(DeltaSeconds);
-
-    for (const BulletMMDRigidRuntime& RB : BulletRigidsRuntime)
+    const FTransform ToComponent = ComponentToWorld.Inverse();
+    for (const int32 Index : DrivingBones)
     {
-        if (!RB.Body || !RB.Body->getMotionState()) continue;
-        if (RB.PhysicsMode == 0) continue;
-        if (RB.RelatedBoneIndex < 0) continue;
-
-        const int32 BoneIdx = RB.RelatedBoneIndex + 1;
-        if (!InOutComponentTransforms.IsValidIndex(BoneIdx)) continue;
-
-        btTransform BoneWorldBT = RB.Body->getWorldTransform();
-        if (RB.ShapeOffset.getBasis().determinant() != 0)
-        {
-            BoneWorldBT = BoneWorldBT * RB.ShapeOffset.inverse();
-        }
-
-        const FTransform BoneWorldUE = BulletToUE(BoneWorldBT, UE_CM_PER_M);
-        InOutComponentTransforms[BoneIdx] = BoneWorldUE * ComponentToWorld.Inverse();
+        const auto& RB = BulletRigidsRuntime[Index];
+        const btTransform BoneWorld = RB.Body->getWorldTransform() * RB.InverseShapeOffset;
+        const FTransform Solved = BulletToUE(BoneWorld) * ToComponent;
+        if (AlignedBodies.IsEmpty()) Write(RB.MeshBoneIndex, Solved);
+        else SolvedBones[Index] = Solved;
     }
+    if (AlignedBodies.IsEmpty()) return;
+    for (const int32 Index : AlignedBodies)
+    {
+        const auto& RB = BulletRigidsRuntime[Index];
+        FTransform Animated;
+        if (!Read(RB.MeshBoneIndex, Animated)) continue;
+        // 相对父骨保留动画位移，旋转取求解结果。偏心刚体的中心与骨骼原点可能不同。
+        FVector Origin = Animated.GetLocation();
+        FTransform Parent;
+        if (RB.DrivenAncestor != INDEX_NONE && Read(BulletRigidsRuntime[RB.DrivenAncestor].MeshBoneIndex, Parent))
+            Origin = SolvedBones[RB.DrivenAncestor].TransformPosition(Parent.InverseTransformPosition(Origin));
+        SolvedBones[Index].SetLocation(Origin);
+    }
+    for (const int32 Index : DrivingBones) Write(BulletRigidsRuntime[Index].MeshBoneIndex, SolvedBones[Index]);
 }
 
-//void FMMDPhysicsSimulator::DebugDraw()
-//{
-//    if (!GPhysCfg.bDebug) return; USkeletalMeshComponent* SkelComp = OwnerSkelComp.Get(); if (!SkelComp) return; UWorld* World = SkelComp->GetWorld(); if (!World) return; static uint32 FrameCounter = 0; ++FrameCounter; const int32 EveryN = FMath::Max(1, GPhysCfg.DebugEveryN); if ((FrameCounter % (uint32)EveryN) != 0) return; const float LifeTime = FMath::Max(0.f, GPhysCfg.DebugLife); const bool bPersistent = LifeTime > 0.f; const float Thickness = 1.5f; const bool bSimple = GPhysCfg.bDebugSimple; const int32 MaxCount = FMath::Max(1, GPhysCfg.DebugMax); const FTransform C2W = SkelComp->GetComponentTransform(); int32 Drawn = 0; for (const BulletRigidBody& RB : BulletRigidBodies){ if (!RB.Body) continue; if (Drawn >= MaxCount) break; ++Drawn; const btTransform WorldB = RB.Body->getWorldTransform(); const FTransform WorldUE = BulletToUE_WorldTransform_YUp(WorldB, UnitScale); const FVector Center = WorldUE.GetLocation(); const FQuat Rot = WorldUE.GetRotation(); const bool bKinematic = (RB.Body->getCollisionFlags() & btCollisionObject::CF_KINEMATIC_OBJECT)!=0; const bool bDynamic = RB.Body->getInvMass() > 0; const FColor Color = bKinematic ? FColor(255,128,0) : (bDynamic ? FColor(0,255,255) : FColor(200,200,200)); if (bSimple){ DrawDebugSphere(World, Center, 2.5f*UnitScale*0.1f, 8, Color, bPersistent, LifeTime, 0, Thickness); } else { DrawDebugCoordinateSystem(World, Center, Rot.Rotator(), 5.f*UnitScale*0.1f, bPersistent, LifeTime, 0, Thickness); DrawDebugSphere(World, Center, 2.0f*UnitScale*0.1f, 8, Color, bPersistent, LifeTime, 0, Thickness); } }
-//    Drawn = 0; for (btTypedConstraint* TC : BulletJoints){ if(!TC) continue; if (Drawn >= MaxCount) break; ++Drawn; auto* C = static_cast<btGeneric6DofSpring2Constraint*>(TC); const btTransform AWorld = C->getRigidBodyA().getWorldTransform(); const btTransform BWorld = C->getRigidBodyB().getWorldTransform(); const btTransform FA = C->getFrameOffsetA(); const btTransform FB = C->getFrameOffsetB(); const FTransform AnchorA_UE = BulletToUE_WorldTransform_YUp(AWorld*FA,UnitScale); const FTransform AnchorB_UE = BulletToUE_WorldTransform_YUp(BWorld*FB,UnitScale); DrawDebugLine(World, AnchorA_UE.GetLocation(), AnchorB_UE.GetLocation(), FColor::Green, bPersistent, LifeTime, 0, Thickness); }
-//}
+void FMMDPhysicsSimulator::TickMMDPhysics(FComponentSpacePoseContext& InPose, TArray<FBoneTransform>& OutBoneTransforms, float DeltaSeconds)
+{
+    if (!DynamicsWorld) return;
+    const auto* Proxy = InPose.AnimInstanceProxy;
+    const FBoneContainer& Bones = Proxy->GetRequiredBones();
+    OutBoneTransforms.Reserve(DrivingBones.Num());
+    TickPose(Proxy->GetComponentTransform(), DeltaSeconds,
+        [&](int32 Index, FTransform& Bone)
+        {
+            const auto Compact = Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(Index));
+            if (!Compact.IsValid()) return false;
+            Bone = InPose.Pose.GetComponentSpaceTransform(Compact);
+            return true;
+        },
+        [&](int32 Index, const FTransform& Bone)
+        {
+            const auto Compact = Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(Index));
+            if (Compact.IsValid()) OutBoneTransforms.Emplace(Compact, Bone);
+        });
+}
 
-//void FMMDPhysicsSimulator::CaptureSnapshot(FMMDPhysicsSimSnapshot& OutSnapshot) const
-//{
-//    OutSnapshot.UnitScale=UnitScale; OutSnapshot.MaxSubSteps=MaxSubSteps; OutSnapshot.FixedTimeStep=FixedTimeStep; OutSnapshot.Bodies.Reset(BulletRigidBodies.Num()); for(int32 i=0;i<BulletRigidBodies.Num();++i){ const BulletRigidBody& RB=BulletRigidBodies[i]; if(!RB.Body) continue; FMMDPhysicsBodyState S; S.BodyIndex=i; const btTransform WorldB=RB.Body->getWorldTransform(); S.WorldUE=BulletToUE_WorldTransform_YUp(WorldB,UnitScale); const btVector3 vB=RB.Body->getLinearVelocity(); const btVector3 wB=RB.Body->getAngularVelocity(); S.LinearVelocityUE=BulletToUE_Vector_YUp(vB,UnitScale); S.AngularVelocityUE = BulletToUE_AngVel_YUp(wB); S.bKinematic=(RB.Body->getCollisionFlags() & btCollisionObject::CF_KINEMATIC_OBJECT)!=0; S.bSleeping=RB.Body->getActivationState()==ISLAND_SLEEPING; OutSnapshot.Bodies.Add(MoveTemp(S)); }
-//}
-
-//bool FMMDPhysicsSimulator::ApplySnapshot(const FMMDPhysicsSimSnapshot& InSnapshot, bool bRespectKinematic)
-//{
-//    if(!DynamicsWorld) return false;
-//    if(InSnapshot.Bodies.Num()<=0) return false;
-//    const int32 N=FMath::Min(BulletRigidBodies.Num(),InSnapshot.Bodies.Num());
-//    for(int32 i=0;i<N;++i){
-//        const FMMDPhysicsBodyState& S=InSnapshot.Bodies[i];
-//        if(!BulletRigidBodies.IsValidIndex(S.BodyIndex)) continue;
-//        BulletRigidBody& RB=BulletRigidBodies[S.BodyIndex];
-//        if(!RB.Body) continue;
-//        const bool bKinematic=(RB.Body->getCollisionFlags() & btCollisionObject::CF_KINEMATIC_OBJECT)!=0;
-//        if(bRespectKinematic && bKinematic) continue;
-//
-//        const btTransform TargetB=UEToBullet_Transform_YUp(S.WorldUE,UnitScale);
-//        RB.Body->setWorldTransform(TargetB);
-//        if(auto* MS=RB.Body->getMotionState()) MS->setWorldTransform(TargetB);
-//
-//        const btVector3 vB=UEToBullet_Vector_YUp(S.LinearVelocityUE,UnitScale);
-//        const btVector3 wB=UEToBullet_AngVel_YUp(S.AngularVelocityUE); // 修正：去掉 UnitScale
-//        RB.Body->setLinearVelocity(vB);
-//        RB.Body->setAngularVelocity(wB);
-//
-//        if(S.bSleeping){ RB.Body->setActivationState(ISLAND_SLEEPING);} else { RB.Body->activate(true);}
-//    }
-//    return true;
-//}
-
-//void FMMDPhysicsSimulator::Shutdown()
-//{
-//    if(DynamicsWorld){ for(btGeneric6DofSpring2Constraint* C: BulletJoints){ if(C){ DynamicsWorld->removeConstraint(C); delete C; }} }
-//    BulletJoints.Empty(); if(DynamicsWorld){ for(BulletRigidBody& RB: BulletRigidBodies){ if(RB.Body){ DynamicsWorld->removeRigidBody(RB.Body); delete RB.Body; } if(RB.MotionState){ delete RB.MotionState; } if(RB.Shape){ delete RB.Shape; } } }
-//    BulletRigidBodies.Empty(); if(DynamicsWorld){ delete DynamicsWorld; DynamicsWorld=nullptr; } if(Solver){ delete Solver; Solver=nullptr; } if(Broadphase){ delete Broadphase; Broadphase=nullptr; } if(Dispatcher){ delete Dispatcher; Dispatcher=nullptr; } if(CollisionConfiguration){ delete CollisionConfiguration; CollisionConfiguration=nullptr; } bInitialized=false; bFirstSyncDone=false;
-//}
+void FMMDPhysicsSimulator::TickMMDPhysicsOnComponentTransforms(TArray<FTransform>& Pose, const FTransform& ComponentToWorld, float DeltaSeconds)
+{
+    // 烘焙直接操作组件空间数组，需像 UE 实时姿态一样让未被刚体驱动的后代继承父骨结果。
+    for (auto& Entry : InheritedBones)
+        if (Pose.IsValidIndex(Entry.Bone)) Entry.Local = Pose[Entry.Bone].GetRelativeTransform(Pose[Entry.Parent]);
+    TickPose(ComponentToWorld, DeltaSeconds,
+        [&](int32 Index, FTransform& Bone)
+        {
+            if (!Pose.IsValidIndex(Index)) return false;
+            Bone = Pose[Index];
+            return true;
+        },
+        [&](int32 Index, const FTransform& Bone)
+        {
+            if (Pose.IsValidIndex(Index)) Pose[Index] = Bone;
+        });
+    for (const auto& Entry : InheritedBones)
+        if (Pose.IsValidIndex(Entry.Bone)) Pose[Entry.Bone] = Entry.Local * Pose[Entry.Parent];
+}
 
 void FMMDPhysicsSimulator::StepSimulationMMD(float DeltaSeconds)
 {
     if (!DynamicsWorld) return;
     if (DeltaSeconds <= 0.f) return;
+#if WITH_EDITOR || WITH_DEV_AUTOMATION_TESTS
+    ++SimulationCalls;
+#endif
     const float ClampedDelta = (MaxDeltaSeconds > 0.f) ? FMath::Min(DeltaSeconds, MaxDeltaSeconds) : DeltaSeconds;
-    DynamicsWorld->stepSimulation(ClampedDelta, MaxSubSteps, FixedTimeStep);
-}////////
+    // 合并子步时 Bullet 会把跟随骨速度均摊到整帧。原版追踪在首步跟随新姿势，后续步保持。
+    AccumulatedTime += ClampedDelta;
+    const int32 PendingSteps = FMath::FloorToInt(AccumulatedTime / FixedTimeStep);
+    AccumulatedTime -= PendingSteps * static_cast<double>(FixedTimeStep);
+    const int32 Steps = FMath::Min(PendingSteps, MaxSubSteps);
+    for (int32 Step = 0; Step < Steps; ++Step)
+        DynamicsWorld->stepSimulation(FixedTimeStep, 1, FixedTimeStep);
+}
 
 void FMMDPhysicsSimulator::Shutdown()
 {
-    if (FloorBody) ConfigureEnvironment(9.8f, false);
+    if (FloorBody) ConfigureEnvironment(0.f, false);
     if (DynamicsWorld)
     {
         for (btGeneric6DofSpringConstraint* C : BulletJoints)
@@ -705,6 +625,11 @@ void FMMDPhysicsSimulator::Shutdown()
         }
     }
     BulletRigidsRuntime.Empty();
+    DrivenByBones.Empty();
+    DrivingBones.Empty();
+    AlignedBodies.Empty();
+    SolvedBones.Empty();
+    InheritedBones.Empty();
 
     if (DynamicsWorld)
     {
@@ -733,6 +658,7 @@ void FMMDPhysicsSimulator::Shutdown()
     }
 
     bInitialized = false;
+    AccumulatedTime = 0.;
     bFirstSyncDone = false;
     OwnerSkelComp = nullptr;
 }

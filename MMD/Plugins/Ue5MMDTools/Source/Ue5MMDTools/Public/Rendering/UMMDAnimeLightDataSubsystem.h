@@ -43,7 +43,8 @@ public:
 
 	/** Collects lights and pushes them to the render thread for the current frame.
 	 *  Called from a view extension's SetupView on the game thread. */
-	void CollectLightsForFrame(UWorld* InWorld = nullptr, const FVector* InCameraPosition = nullptr);
+	void CollectLightsForFrame(UWorld* InWorld = nullptr, const FVector* InCameraPosition = nullptr,
+		TOptional<bool> NeedsLegacy = {});
 
 	/** 判断给定世界本帧是否需要收集与写入旧 Unlit LightDataRT（纯原生 Substrate Toon 世界按需休眠）。 */
 	bool ShouldCollectLightsForWorld(UWorld* World) const;

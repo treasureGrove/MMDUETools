@@ -1,4 +1,5 @@
 #include "Studio/MMDStudioService.h"
+#include "Studio/MMDStudioViewport.h"
 #include "Studio/MMDStudioFileDrop.h"
 #include "Studio/MMDStudioMaterials.h"
 #include "Studio/MMDStudioLooks.h"
@@ -71,13 +72,36 @@ public:
 			+ SVerticalBox::Slot().AutoHeight().Padding(9,9,9,12)[Tabs]
 			+ SVerticalBox::Slot().FillHeight(1)[Pages]
 			+ SVerticalBox::Slot().AutoHeight().Padding(10,6)
-			[SNew(SCheckBox).IsChecked_Lambda([]{return IsListening() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;})
-				.OnCheckStateChanged_Lambda([this](ECheckBoxState State){ if (!Listen(State == ECheckBoxState::Checked)) SetStatus(TEXT("无法在 Saved 下创建会话。")); })
-				.ToolTipText(FText::FromString(TEXT("允许能写入此工程 Saved 的本机 CLI / MCP 修改关卡和制作资产。关闭开关或退出编辑器后停止。")))
-				[SNew(STextBlock).Text(NSLOCTEXT("MMDStudio","EnableLive","允许本机 AI 编辑  ·  CLI / MCP"))]]];
+			[SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+				[SNew(SCheckBox).IsChecked_Lambda([]{return IsListening() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;})
+					.OnCheckStateChanged_Lambda([this](ECheckBoxState State){ if (!Listen(State == ECheckBoxState::Checked)) SetStatus(TEXT("无法在 Saved 下创建会话。")); })
+					.ToolTipText(FText::FromString(TEXT("允许能写入此工程 Saved 的本机 CLI / MCP 修改关卡和制作资产。关闭开关或退出编辑器后停止。")))
+					[SNew(STextBlock).AutoWrapText(true).Text(NSLOCTEXT("MMDStudio","EnableLive","允许本机 AI 编辑  ·  CLI / MCP"))]]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6,0,0,0)
+				[SNew(SButton).Tag(TEXT("MMDStudio.Measure"))
+					.Visibility_Lambda([] {return VisiblePage() == EPage::Output ? EVisibility::Collapsed : EVisibility::Visible;})
+					.IsEnabled_Lambda([this]{ return !Measurement; })
+					.ToolTipText(FText::FromString(TEXT("点击后持续转动光照透视视口 10 秒，可同时换材质。95% 的帧间隔在所示时间以内，越低越好。详见输出日志 [MMDPerf]。")))
+					.Text_Lambda([this]{ return FText::FromString(MeasureLabel); })
+					.OnClicked_Lambda([this]{
+						Measurement = FSceneViewExtensions::NewExtension<FStudioViewportMeasurement>();
+						MeasureLabel = TEXT("采样中…");
+						RegisterActiveTimer(FStudioViewportMeasurement::Duration, FWidgetActiveTimerDelegate::CreateSP(this, &SStudioPanel::FinishMeasurement));
+						return FReply::Handled();
+					})]]];
 	}
 
 private:
+	TSharedPtr<FStudioViewportMeasurement> Measurement;
+	FString MeasureLabel = TEXT("测帧耗时");
+	EActiveTimerReturnType FinishMeasurement(double, float)
+	{
+		MeasureLabel = Measurement->Report();
+		Measurement.Reset();
+		return EActiveTimerReturnType::Stop;
+	}
+
 	TSharedPtr<STextBlock> Status;
 	TWeakObjectPtr<AActor> Camera;
 	TArray<TWeakObjectPtr<AActor>> Lights;
