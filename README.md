@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/treasureGrove/MMDUETools?style=flat-square&label=release)](https://github.com/treasureGrove/MMDUETools/releases/latest)
 [![Unreal](https://img.shields.io/badge/UE-5.8.3%20%2F%20Win64-0b6fcb?style=flat-square)](docs/BUILD_ENVIRONMENT.md)
-[![License](https://img.shields.io/badge/license-MIT-2f855a?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-2f855a?style=flat-square)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/treasureGrove/MMDUETools?style=flat-square&color=f5b301)](https://github.com/treasureGrove/MMDUETools/stargazers)
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
@@ -122,7 +122,7 @@
 | 布光与舞台 | 八套影棚与风格预设，一键切换 | 自己在 UE 里搭 | 无内置影棚 |
 | 出片 | 预览即成品，后台 MP4 与帧序列 | 自己配 Movie Render Queue | 自己配 |
 | 批处理 | CLI 与 JSON 报告 | 无 | 无 |
-| 许可 | MIT，可商用 | 各自许可证 | 以各自仓库为准 |
+| 许可 | [MITNC-1.0](LICENSE) | 各自许可证 | 以各自仓库为准 |
 
 导入保真度上，[MMD2Unreal](https://github.com/JDui/MMD2Unreal) 和 [IM4U](https://github.com/tekifuta/IM4U) 做得更细（SDEF、IK 实时求值、VMD 回写），它们解决的是「角色在 UE 里像不像」。本项目解决的是「这条片子今天能不能出」。两边可以同时装。
 

@@ -37,4 +37,4 @@ Release notes, channel checklist and the numbers we watch live in [docs/RELEASE_
 
 ## Asset and license policy
 
-The MIT license applies to project code. It does not apply to third-party MMD models, motions, textures, music or images. Keep original notices and link to the author source. Do not add an asset to the repository merely because it is usable in a local test.
+The [MITNC-1.0](LICENSE) license applies to project code. It does not apply to third-party MMD models, motions, textures, music or images. Keep original notices and link to the author source. Do not add an asset to the repository merely because it is usable in a local test.

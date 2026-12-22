@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/treasureGrove/MMDUETools?style=flat-square&label=release)](https://github.com/treasureGrove/MMDUETools/releases/latest)
 [![Unreal](https://img.shields.io/badge/UE-5.8.3%20%2F%20Win64-0b6fcb?style=flat-square)](docs/BUILD_ENVIRONMENT.md)
-[![License](https://img.shields.io/badge/license-MIT-2f855a?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-2f855a?style=flat-square)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/treasureGrove/MMDUETools?style=flat-square&color=f5b301)](https://github.com/treasureGrove/MMDUETools/stargazers)
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
@@ -66,10 +66,10 @@ MP4 の書き出しには Windows D3D12 SM6 と、PATH の通った `ffmpeg` / `
 | 髪と服の物理 | Bullet を内蔵。ポーズ固定で物理だけ継続 | Blender で事前ベイク | KawaiiPhysics／独自ソルバ |
 | 照明とステージ | 8 種類のスタジオとスタイルをワンクリック | 自分で組む | 内蔵ステージなし |
 | 書き出し | プレビューがそのまま作品。MP4 と連番 | Movie Render Queue を自分で設定 | 自分で設定 |
-| ライセンス | MIT（商用可） | 各プロジェクト次第 | 各リポジトリを確認 |
+| ライセンス | [MITNC-1.0](LICENSE) | 各プロジェクト次第 | 各リポジトリを確認 |
 
 取り込みの忠実度（SDEF、IK のリアルタイム評価、VMD への書き戻し）では [MMD2Unreal](https://github.com/JDui/MMD2Unreal) と [IM4U](https://github.com/tekifuta/IM4U) のほうが細かい部分まで対応しています。このプラグインが解くのは「今日この 1 本を出せるか」です。併用もできます。
 
 ## ライセンスとクレジット
 
-コードは MIT ライセンスです。同梱しない第三者のモデル、モーション、音声、画像はそれぞれの作者のライセンスに従い、本プロジェクトが再許諾するものではありません。デモ画像のクレジットは[中国語ページの借物表](README.md#借物表)と [MODEL_SOURCES.md](MODEL_SOURCES.md) にまとめてあります。
+コードは [MITNC-1.0](LICENSE) に従います。同梱しない第三者のモデル、モーション、音声、画像はそれぞれの作者のライセンスに従い、本プロジェクトが再許諾するものではありません。デモ画像のクレジットは[中国語ページの借物表](README.md#借物表)と [MODEL_SOURCES.md](MODEL_SOURCES.md) にまとめてあります。

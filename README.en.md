@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/treasureGrove/MMDUETools?style=flat-square&label=release)](https://github.com/treasureGrove/MMDUETools/releases/latest)
 [![Unreal](https://img.shields.io/badge/UE-5.8.3%20%2F%20Win64-0b6fcb?style=flat-square)](docs/BUILD_ENVIRONMENT.md)
-[![License](https://img.shields.io/badge/license-MIT-2f855a?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-2f855a?style=flat-square)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/treasureGrove/MMDUETools?style=flat-square&color=f5b301)](https://github.com/treasureGrove/MMDUETools/stargazers)
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
@@ -86,7 +86,7 @@ If what you actually need is maximum import fidelity (SDEF, live IK evaluation, 
 | Lighting and stage | Eight studios and style presets, one click | Build it yourself | No built-in stage |
 | Delivery | Preview is the shot, background MP4 and frames | Configure Movie Render Queue | Configure it yourself |
 | Batch work | CLI with JSON reports | None | None |
-| License | MIT, commercial use allowed | Per project | Check each repository |
+| License | [MITNC-1.0](LICENSE) | Per project | Check each repository |
 
 ## If it saved you time
 
@@ -102,4 +102,4 @@ Bug reports and feature requests are welcome. Please include your UE version, pl
 
 ## License and third-party assets
 
-The plugin code is MIT licensed. Third-party models, textures, motions and audio keep their original licenses and are not relicensed by this project. See [MODEL_SOURCES.md](MODEL_SOURCES.md) and the included source notices before using any asset.
+The plugin code is licensed under [MITNC-1.0](LICENSE). Third-party models, textures, motions and audio keep their original licenses and are not relicensed by this project. See [MODEL_SOURCES.md](MODEL_SOURCES.md) and the included source notices before using any asset.
